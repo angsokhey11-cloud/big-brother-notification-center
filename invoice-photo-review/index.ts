@@ -235,10 +235,20 @@ async function deliverBatch(batchId:string,reviewer:string){
     const copy=safeCopySource(destinations,ledger,d,i,parts,reviewer,batch.approved_at);
     // Only copy a fully confirmed album from the same mapped group, with unchanged source mapping.
     if(copy){
-      result=await tg("copyMessages",{...dst,...copy});
-      if(!Array.isArray(result))throw Error("Telegram copy response uncertain");
-      if(result.length===0)result=undefined; // no messages copied; upload normally
-      else {telegramAccepted=true;if(result.length!==parts.length)throw Error("Telegram copied only part of album; verify before retrying");}
+      // Explicit Telegram rejection means no successful copy result; fall back to upload.
+      // Ambiguous transport errors and partial copies must never trigger an automatic resend.
+      const res=await fetch("https://api.telegram.org/bot"+botToken()+"/copyMessages",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...dst,...copy}),signal:AbortSignal.timeout(30000)});
+      const copied=await res.json().catch(()=>null);
+      if(!res.ok||copied?.ok!==true){
+        if(copied?.ok===false&&[400,403].includes(Number(copied.error_code))&&/not found|can't be copied|cannot be copied|protected content|message to copy|chat not found|forbidden/i.test(val(copied.description)))result=undefined;
+        else if(copied?.ok===false&&Number(copied.error_code)===429)throw Error("Telegram copy rate limited");
+        else throw Error("Telegram copy response uncertain");
+      }else{
+        result=copied.result;
+        if(!Array.isArray(result))throw Error("Telegram copy response uncertain");
+        if(result.length===0)result=undefined;
+        else {telegramAccepted=true;if(result.length!==parts.length)throw Error("Telegram copied only part of album; verify before retrying");}
+      }
     }
     // The untouched path retains the original Telegram file IDs.
     if(result!==undefined){/* already copied */}

@@ -67,7 +67,11 @@ function validQuad(c){
 function prepareGeometry(src,proposal){
  const t=thumbnail(src),local=paperEdges(t);
  // Prefer complete AI boundary; use local detector only with four verified edges.
- const c=proposal.page_complete&&validQuad(proposal.corners)?proposal.corners:validQuad(local)?local:null;
+ const ai=proposal.page_complete&&validQuad(proposal.corners)?proposal.corners:null;
+ // Refine the model's boundary only when independent pixel edges closely agree.
+ const localValid=validQuad(local);
+ const agrees=ai&&localValid&&ai.every((p,i)=>Math.hypot(p.x-local[i].x,p.y-local[i].y)<=35);
+ const c=agrees?local:ai||(localValid?local:null);
  return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===local?"local_edges":"ai_edges"):"full_frame"};
 }
 function deskewSafe(out,angle,maxSide){
@@ -109,7 +113,7 @@ function warpPixels(src,proposal,maxSide=1440){
   const p=corners.map(q=>({x:q.x*(w-1)/1000,y:q.y*(h-1)/1000}));
   const cx=p.reduce((s,q)=>s+q.x,0)/4,cy=p.reduce((s,q)=>s+q.y,0)/4;
   // Expand the proposed paper boundaries; avoid clipping ink at edges.
-  const padded=p.map(q=>({x:Math.min(w-1,Math.max(0,cx+(q.x-cx)*1.012)),y:Math.min(h-1,Math.max(0,cy+(q.y-cy)*1.012))}));
+  const padded=p.map(q=>({x:Math.min(w-1,Math.max(0,cx+(q.x-cx)*1.025)),y:Math.min(h-1,Math.max(0,cy+(q.y-cy)*1.025))}));
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   const pw=(dist(padded[0],padded[1])+dist(padded[3],padded[2]))/2,ph=(dist(padded[0],padded[3])+dist(padded[1],padded[2]))/2;
   if(pw>0.48*w&&ph>0.48*h&&pw/ph>0.45&&pw/ph<2.25){pts=padded;crop=true}
@@ -168,7 +172,11 @@ export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
  const g=prepareGeometry(src,proposal);
  let out=warpPixels(src,g,maxSide);
- if(!out.cropped&&g.angle&&(!g.rotation||g.rotation===180))out=deskewSafe(out,g.angle,maxSide);
+ // A perspective warp can leave residual tilt if the proposed corners are imprecise.
+ // Re-measure the actual printed grid after the warp and keep every visible pixel.
+ const residual=lineAngle(thumbnail(out));
+ const angle=residual||(!out.cropped&&(!g.rotation||g.rotation===180)?g.angle:0);
+ if(angle)out=deskewSafe(out,angle,maxSide);
  out=lightSharpen(out);
  return {...out,geometry_source:out.cropped?g.source:"full_frame",quality:out.cropped?"cropped":out.deskew_degrees?"deskewed_boundary_uncertain":"boundary_uncertain"};
 }
