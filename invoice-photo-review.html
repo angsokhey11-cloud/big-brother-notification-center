@@ -112,8 +112,8 @@ const safe=(x)=>String(x??"");
 const status=(message,error=false)=>{el("alert").textContent=message;el("alert").className="msg"+(error?" error":"");el("alert").classList.remove("hide")};
 const clearStatus=()=>el("alert").classList.add("hide");
 function section(name){for(const id of ["loading","empty","review","summary"])el(id).classList.toggle("hide",id!==name)}
-async function call(action,args={},image=false,upload=null){
- let options={method:"POST"};
+async function call(action,args={},image=false,upload=null,signal=undefined){
+ let options={method:"POST",signal};
  if(upload){
   const form=new FormData();
   for(const [key,value] of Object.entries({action,init_data:initData,...args}))form.append(key,String(value));
@@ -131,7 +131,29 @@ async function call(action,args={},image=false,upload=null){
 function itemReady(x){return ["confirmed","ai_proposed"].includes(x.review_state)&&x.invoice_no&&x.invoice_date}
 function completed(){return items.filter(itemReady).length}
 function setPhoto(src){if(blobUrl){URL.revokeObjectURL(blobUrl);blobUrl=null}if(src){blobUrl=src;el("photo").src=src;el("photo").classList.remove("hide");el("photoPlaceholder").classList.add("hide")}else{el("photo").classList.add("hide");el("photoPlaceholder").classList.remove("hide")}}
-let renderToken=0;
+let renderToken=0,photoAhead=null;
+function clearPhotoAhead(){if(photoAhead){photoAhead.controller.abort();photoAhead=null;}}
+function photoKey(batchId,item){return batchId+":"+item.queue_id;}
+function nextReviewIndex(rows,current){
+ if(rows.some(x=>x.review_state==="ai_proposed"))return rows.findIndex((x,j)=>j!==current&&!itemReady(x));
+ return current+1<rows.length?current+1:-1;
+}
+function preloadNextPhoto(){
+ clearPhotoAhead();
+ if(preview||batch?.status!=="awaiting_review")return;
+ const n=nextReviewIndex(items,index),item=items[n];
+ if(!item)return;
+ const controller=new AbortController(),key=photoKey(batch.batch_id,item);
+ photoAhead={key,controller,at:Date.now(),promise:call("photo",{batch_id:batch.batch_id,queue_id:item.queue_id},true,null,controller.signal).catch(()=>null)};
+}
+async function loadReviewPhoto(batchId,item){
+ const key=photoKey(batchId,item);
+ if(photoAhead?.key===key&&Date.now()-photoAhead.at<30000){
+  const p=photoAhead.promise;photoAhead=null;
+  const file=await p;if(file)return file;
+ }else clearPhotoAhead();
+ return await call("photo",{batch_id:batchId,queue_id:item.queue_id},true);
+}
 function closeEditor(){
  el("editor").classList.add("hide");el("photo").classList.remove("hide");
  sourceCanvas=null;rotatedCanvas=null;cropStart=null;cropEnd=null;cropping=false;
@@ -264,7 +286,7 @@ el("restoreOriginal").onclick=async()=>{
  finally{busy=false}
 };
 async function render(){
- if(!items.length){section("empty");return}
+ if(!items.length){clearPhotoAhead();section("empty");return}
  section("review");clearStatus();
  closeEditor();pendingImage=null;resetOriginal=false;
  const i=items[index];if(!i)return;
@@ -285,9 +307,10 @@ async function render(){
  const t=++renderToken;
  if(preview)return;
  try{
-  const file=await call("photo",{batch_id:batch.batch_id,queue_id:i.queue_id},true);
+  const file=await loadReviewPhoto(batch.batch_id,i);
   if(t!==renderToken)return;
   setPhoto(URL.createObjectURL(file));
+  preloadNextPhoto();
  }catch(err){if(t===renderToken){el("photoPlaceholder").textContent="Could not load this photo. Try opening the review again.";status(err.message,true)}}
 }
 async function saveCurrent(){
@@ -394,6 +417,7 @@ function renderRangeSummary(rows){
 }
 
 function showSummary(){
+ ++renderToken;clearPhotoAhead();
  section("summary");clearStatus();
  const n=completed();el("completeCount").textContent=n+"/"+items.length+" ready";
  renderRangeSummary(items);
@@ -508,7 +532,7 @@ async function init(){
  try{
   const out=await call("load");
   if(out.empty||!out.items?.length){el("mode").textContent="No review task";section("empty");el("emptyText").textContent="No active invoice batch yet. Forward your chosen invoice photos to the bot privately. Then tap /done or wait for the automatic review message.";return}
-  batch=out.batch;items=out.items;index=items.findIndex(x=>!itemReady(x));if(index<0){index=0;showSummary();return;}
+  clearPhotoAhead();batch=out.batch;items=out.items;index=items.findIndex(x=>!itemReady(x));if(index<0){index=0;showSummary();return;}
   // Resume the saved date when reopening an interrupted review.
   rememberedDate=items.slice(0,index).reverse().find(x=>x.invoice_date)?.invoice_date||
     items.find(x=>x.invoice_date)?.invoice_date||"";
