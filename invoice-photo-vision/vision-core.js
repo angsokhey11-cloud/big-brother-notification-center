@@ -37,3 +37,14 @@ export function extractOutput(r){
  if(!text)throw Error("VISION_EMPTY");
  return normalize(JSON.parse(text));
 }
+
+export function extractGemini(r){
+ const c=r?.candidates?.[0];
+ if(c?.finishReason!=="STOP")throw Error("VISION_INCOMPLETE");
+ const t=(c.content?.parts||[]).filter(p=>p.thought!==true&&typeof p.text==="string").map(p=>p.text).join("");
+ if(!t)throw Error("VISION_EMPTY");
+ return normalize(JSON.parse(t));
+}
+export function geminiRequest(instruction,parts){
+ return {store:false,systemInstruction:{parts:[{text:instruction}]},contents:[{role:"user",parts}],generationConfig:{candidateCount:1,maxOutputTokens:900,thinkingConfig:{thinkingLevel:"MINIMAL"},responseMimeType:"application/json",responseJsonSchema:schema}};
+}
