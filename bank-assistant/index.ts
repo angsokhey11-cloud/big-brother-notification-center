@@ -989,6 +989,21 @@ async function replyToPrivateIdentity(m:any):Promise<boolean>{
 }
 // The photo organizer listens ONLY to forwarded photos in the explicitly mapped private chat.
 // Groups remain outgoing destinations, never scanned or queued.
+async function invoicePhotoApproveCallback(cb:any):Promise<boolean>{
+ const m=val(cb?.data).match(/^bbpic:([0-9a-f-]{36}):([0-9]{13})$/i);
+ if(!m)return false;
+ const user=val(cb.from?.id);
+ if(cb.message?.chat?.type!=="private"||val(cb.message?.chat?.id)!==user||cb.from?.is_bot===true||!await allowed(user)){
+  await tg("answerCallbackQuery",{callback_query_id:cb.id,text:"Private reviewer only.",show_alert:true});return true;
+ }
+ const {data,error}=await db().rpc("bb_invoice_photo_quick_approve_v1",{p_batch:m[1],p_reviewer:user,p_notice_ms:Number(m[2])});
+ if(error||!data?.ok){await tg("answerCallbackQuery",{callback_query_id:cb.id,text:val(data?.reason)||"Approval unavailable. Open Review Pictures.",show_alert:true});return true;}
+ await tg("answerCallbackQuery",{callback_query_id:cb.id,text:"Delivery queued"});
+ await tg("editMessageReplyMarkup",{chat_id:user,message_id:cb.message.message_id,reply_markup:{inline_keyboard:[]}}).catch(()=>{});
+ await tg("sendMessage",{chat_id:user,text:"✅ "+Number(data.count)+" invoice pictures approved. Delivery is queued in sorted albums; no need to keep a review window open."});
+ return true;
+}
+
 async function invoicePhotoPrivate(m:any):Promise<boolean>{
  if(val(m?.chat?.type)!=="private"||m.from?.is_bot===true||val(m.chat?.id)!==val(m.from?.id))return false;
  const user=val(m.from?.id),txt=val(m.text);
@@ -1309,6 +1324,7 @@ Deno.serve(async(req:Request)=>{
     }
   }
   if(u.callback_query){
+    if(await invoicePhotoApproveCallback(u.callback_query))return Response.json({ok:true});
     if(await forwardPrivateStaffV3(u,cfg.secret))return Response.json({ok:true});
     const scope=await bankScope(u.callback_query.message);
     if(scope&&await scopeAllows({from:u.callback_query.from},scope)){

@@ -174,8 +174,9 @@ Deno.serve(async(req:Request)=>{
    let sent=0,failed=0;
    for(const b of rows||[]){
      // Conditional notice-claim prevents duplicated reminders when cron overlaps.
+     const noticeAt=new Date();
      const {data:claimed,error:claimError}=await client.from("bb_invoice_photo_review_batches")
-       .update({review_notice_sent_at:new Date().toISOString()}).eq("batch_id",b.batch_id)
+       .update({review_notice_sent_at:noticeAt.toISOString()}).eq("batch_id",b.batch_id)
        .eq("status","awaiting_review").is("review_notice_sent_at",null).select("batch_id");
      if(claimError)throw claimError;
      if(!claimed?.length)continue;
@@ -194,11 +195,15 @@ Deno.serve(async(req:Request)=>{
      const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Unusual handwritten date; independent AI check needs confirmation":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
      const details=exceptions.slice(0,12).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+description(x)).join("\n");
      const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+cropped+" perspective crops; "+deskewed+" deskewed; "+fullFrame+" full-frame enhancements; "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+qualityNote+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
+     const quick=usedAI&&count>0&&ready===count;
+     const buttons:any[][]=[];
+     if(quick)buttons.push([{text:"✅ Approve & Send",callback_data:"bbpic:"+b.batch_id+":"+noticeAt.getTime()}]);
+     buttons.push([{text:"📋 Review Pictures",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=gemini-pilot-20261203"}}]);
      try{
        await tg("sendMessage",{
          chat_id:b.reviewer_telegram_user_id,
-         text:notice,
-         reply_markup:{inline_keyboard:[[{text:"📋 Review Pictures",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=gemini-pilot-20261203"}}]]}
+         text:quick?notice+"\nAll invoice details are ready. Approve directly here, or open Review Pictures.":notice,
+         reply_markup:{inline_keyboard:buttons}
        });
        sent++;
      }catch(err){
