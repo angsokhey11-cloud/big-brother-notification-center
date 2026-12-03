@@ -191,7 +191,7 @@ Deno.serve(async(req:Request)=>{
      const deskewed=items?.filter((x:any)=>x.vision_result?.geometry==="deskewed_full_frame").length||0;
      const boundaryWarnings=items?.filter((x:any)=>["boundary_uncertain","deskewed_boundary_uncertain"].includes(x.vision_result?.image_quality))||[];
      const uncropped=boundaryWarnings.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement");
-     const reasons:Record<string,string>={BOUNDARY_CONFLICT:"paper boundary estimates disagree",NO_SAFE_BOUNDARY:"no safe four-corner boundary",WARP_SIZE_GUARD:"crop size safety guard"};
+     const reasons:Record<string,string>={BOUNDARY_CONFLICT:"paper boundary estimates disagree",NO_SAFE_BOUNDARY:"no safe four-corner boundary",WARP_SIZE_GUARD:"crop size safety guard",PAPER_CONTINUES_OUTSIDE:"paper continues beyond proposed crop",POSSIBLE_INK_OUTSIDE:"possible handwriting or printed marks outside crop"};
      const cropDetails=uncropped.slice(0,8).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+(reasons[x.vision_result?.geometry_reason]||"uncertain paper boundary")).join("\n");
      const qualityNote=boundaryWarnings.length?"\n"+uncropped.length+" photos enhanced without cropping; "+(boundaryWarnings.length-uncropped.length)+" cropped with possible residual tilt. No content was intentionally removed when a safe crop could not be established.\n"+(cropDetails?cropDetails+"\n":""):"";
      const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
