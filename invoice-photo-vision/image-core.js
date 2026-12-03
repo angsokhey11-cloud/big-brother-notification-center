@@ -62,37 +62,6 @@ function validQuad(c){
  const area=c.reduce((s,p,i)=>s+p.x*c[(i+1)%4].y-p.y*c[(i+1)%4].x,0)/2;
  return area>=300000&&c.every((p,i)=>cross(p,c[(i+1)%4],c[(i+2)%4])>0);
 }
-// Compare the narrow disagreement strip, not just the corner distance.
-function tighterSupported(t,outer,inner){
- const inside=(x,y,q)=>{for(let i=0;i<4;i++){const a=q[i],b=q[(i+1)%4];if((b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x)<0)return false;}return true;};
- let removed=0,added=0,outside=0,ink=0;
- for(let y=0;y<t.h;y+=1)for(let x=0;x<t.w;x+=1){
-  const nx=x/(t.w-1)*1000,ny=y/(t.h-1)*1000,a=inside(nx,ny,outer),b=inside(nx,ny,inner);
-  if(b&&!a){added++;continue;}if(!a||b)continue;
-  removed++;const i=(y*t.w+x)*3,r=t.d[i],g=t.d[i+1],bl=t.d[i+2];
-  if((r>=247&&g>=247&&bl>=247)||(r-g>14&&(r-bl>15||bl-g>8)))outside++;
-  if((r<140&&bl-r>20&&g-r>8)||(r>g+40&&r>bl+40&&g<140))ink++;
- }
- return removed>=30&&removed<=t.w*t.h*.10&&added<=removed*.10&&outside>=removed*.65&&ink<=removed*.005;
-}
-
-// Preserve both nearby boundary estimates without choosing a potentially clipped one.
-function safeEnvelope(local,ai){
- if(!validQuad(local)||!validQuad(ai)||local.some((p,i)=>Math.hypot(p.x-ai[i].x,p.y-ai[i].y)>100))return null;
- const lines=local.map((p,i)=>{
-  const q=local[(i+1)%4],dx=q.x-p.x,dy=q.y-p.y,len=Math.hypot(dx,dy),nx=-dy/len,ny=dx/len;
-  const k=nx*p.x+ny*p.y;
-  const shifted=Math.min(k,...ai.map(a=>nx*a.x+ny*a.y));
-  return {nx,ny,k:shifted};
- });
- const out=lines.map((b,i)=>{const a=lines[(i+3)%4],det=a.nx*b.ny-a.ny*b.nx;return {x:(a.k*b.ny-a.ny*b.k)/det,y:(a.nx*b.k-a.k*b.nx)/det};});
- if(!validQuad(out)||!out.every((p,i)=>Math.hypot(p.x-local[i].x,p.y-local[i].y)<=100))return null;
- const area=q=>q.reduce((s,p,i)=>s+p.x*q[(i+1)%4].y-p.y*q[(i+1)%4].x,0)/2;
- if(area(out)>area(local)*1.18||area(out)>area(ai)*1.18||area(out)>950000)return null;
- const contains=p=>out.every((a,i)=>{const b=out[(i+1)%4];return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)>=-0.00001;});
- return [...local,...ai].every(contains)?out:null;
-}
-
 function prepareGeometry(src,proposal){
  const t=thumbnail(src),local=paperEdges(t);
  // Prefer complete AI boundary; use local detector only with four verified edges.
@@ -103,9 +72,8 @@ function prepareGeometry(src,proposal){
  // Independently corroborated edges take priority. Conflicting detections are
  // not permission to trim away a different portion of an accounting document.
  const conflict=ai&&localValid&&!agrees;
- const envelope=conflict?safeEnvelope(local,ai):null;
- const c=conflict?envelope:agrees?(tighterSupported(t,local,ai)?ai:local):ai||(localValid?local:null);
- return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===envelope?"safe_envelope":c===local?"local_edges":"ai_edges"):"full_frame",geometry_reason:conflict?(envelope?"NEARBY_BOUNDARIES_ENCLOSED":"BOUNDARY_CONFLICT"):c?"BOUNDARY_ACCEPTED":"NO_SAFE_BOUNDARY"};
+ const c=conflict?null:agrees?local:ai||(localValid?local:null);
+ return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===local?"local_edges":"ai_edges"):"full_frame"};
 }
 function lightSharpen(out){
  const {width:w,height:h,data}=out,prev=new Uint8Array(data);
@@ -120,61 +88,12 @@ function lightSharpen(out){
  }return out;
 }
 
-// Protect the actual padded crop against removal of visible paper and ink.
-function protectCrop(src,quad){
- const {width:w,height:h,data:d}=src;
- const rgb=(x,y)=>{const i=(Math.round(y)*w+Math.round(x))*4;return [d[i],d[i+1],d[i+2]];};
- const inFrame=(x,y)=>x>=0&&x<=w-1&&y>=0&&y<=h-1;
- const lum=p=>.299*p[0]+.587*p[1]+.114*p[2];
- const pale=p=>lum(p)>130&&Math.max(...p)-Math.min(...p)<65&&Math.abs(p[0]-p[1])<23;
- const similar=(a,b)=>Math.max(...a.map((v,i)=>Math.abs(v-b[i])))<=27;
- const step=Math.max(2,Math.min(w,h)*.012);
- for(let i=0;i<4;i++){
-  const a=quad[i],b=quad[(i+1)%4],dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy),nx=-dy/len,ny=dx/len;
-  let matched=0,run=0,longest=0;
-  for(let j=0;j<48;j++){
-   const t=(j+.5)/48,x=a.x+dx*t,y=a.y+dy*t,ix=x+nx*step,iy=y+ny*step;
-   let samePaper=false;
-   if(inFrame(ix,iy)){
-    const inside=rgb(ix,iy);
-    if(pale(inside)){
-     let n=0;
-     for(const k of [1,2,3]){
-      const ox=x-nx*step*k,oy=y-ny*step*k;
-      if(inFrame(ox,oy)){const outside=rgb(ox,oy);if(pale(outside)&&similar(inside,outside))n++;}
-     }
-     samePaper=n>=2;
-    }
-   }
-   if(samePaper){matched++;run++;longest=Math.max(longest,run);}else run=0;
-  }
-  if(matched>=14||longest>=9)return "PAPER_CONTINUES_OUTSIDE";
- }
- const stride=Math.max(1,Math.ceil(Math.max(w,h)/900)),r=Math.max(4,Math.round(Math.min(w,h)/100));
- const offsets=[[-r,0],[r,0],[0,-r],[0,r]];
- const lines=quad.map((a,i)=>{const b=quad[(i+1)%4],dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);return {nx:-dy/len,ny:dx/len,k:(-dy*a.x+dx*a.y)/len};});
- let hits=0;
- for(let y=0;y<h;y+=stride)for(let x=0;x<w;x+=stride){
-  let outside=false;for(const l of lines)if(l.nx*x+l.ny*y<l.k-.5){outside=true;break;}if(!outside)continue;
-  const i=(y*w+x)*4,red=d[i],green=d[i+1],blue=d[i+2],l=.299*red+.587*green+.114*blue;
-  if(l>210||!(blue-red>10||red-green>20||l<155))continue;
-  let neighbors=0;
-  for(const [ox,oy] of offsets){
-   if(!inFrame(x+ox,y+oy))continue;
-   const bg=rgb(x+ox,y+oy);
-   if(pale(bg)&&lum(bg)-l>=24)neighbors++;
-  }
-  if(neighbors>=2&&++hits>=8)return "POSSIBLE_INK_OUTSIDE";
- }
- return null;
-}
-
 // Pixel-only document correction: no synthesis, handwriting or text rewriting.
 function warpPixels(src,proposal,maxSide=1440){
  const w=src.width,h=src.height;
  if(!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||w<32||h<32||w*h>8_000_000||src.data.length!==w*h*4)throw Error("IMAGE_DIMENSIONS");
  let corners=proposal.corners;
- let crop=false,guardReason=null;
+ let crop=false;
  const full=[{x:0,y:0},{x:w-1,y:0},{x:w-1,y:h-1},{x:0,y:h-1}];
  let pts=full;
  if(corners&&proposal.page_complete){
@@ -182,7 +101,7 @@ function warpPixels(src,proposal,maxSide=1440){
   const cx=p.reduce((s,q)=>s+q.x,0)/4,cy=p.reduce((s,q)=>s+q.y,0)/4;
   // Expand the proposed paper boundaries; avoid clipping ink at edges.
   // One uniform expansion preserves the quadrilateral, unlike per-corner clamping.
-  let expand=1.06;
+  let expand=1.025;
   for(const q of p){const dx=q.x-cx,dy=q.y-cy;
    if(dx>0)expand=Math.min(expand,(w-1-cx)/dx);else if(dx<0)expand=Math.min(expand,-cx/dx);
    if(dy>0)expand=Math.min(expand,(h-1-cy)/dy);else if(dy<0)expand=Math.min(expand,-cy/dy);
@@ -190,10 +109,7 @@ function warpPixels(src,proposal,maxSide=1440){
   const padded=p.map(q=>({x:cx+(q.x-cx)*expand,y:cy+(q.y-cy)*expand}));
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   const pw=(dist(padded[0],padded[1])+dist(padded[3],padded[2]))/2,ph=(dist(padded[0],padded[3])+dist(padded[1],padded[2]))/2;
-  if(pw>0.48*w&&ph>0.48*h&&pw/ph>0.45&&pw/ph<2.25){
-   guardReason=protectCrop(src,padded);
-   if(!guardReason){pts=padded;crop=true;}
-  }
+  if(pw>0.48*w&&ph>0.48*h&&pw/ph>0.45&&pw/ph<2.25){pts=padded;crop=true}
  }
  // Projective map from unit rectangle to original four corners.
  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
@@ -242,7 +158,7 @@ function warpPixels(src,proposal,maxSide=1440){
   }
   data[oi+3]=255;
  }
- return {width:dw,height:dh,data,cropped:crop,guard_reason:guardReason};
+ return {width:dw,height:dh,data,cropped:crop};
 }
 
 export function correctPixels(src,proposal,maxSide=1440){
@@ -254,5 +170,5 @@ export function correctPixels(src,proposal,maxSide=1440){
  const residual=lineAngle(thumbnail(out));
  const quality=out.cropped&&Math.abs(residual)<2?"cropped":"boundary_uncertain";
  out=lightSharpen(out);
- return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,geometry_reason:out.guard_reason||(!out.cropped&&g.corners?"WARP_SIZE_GUARD":g.geometry_reason),residual_degrees:residual,deskew_degrees:0};
+ return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,residual_degrees:residual,deskew_degrees:0};
 }
