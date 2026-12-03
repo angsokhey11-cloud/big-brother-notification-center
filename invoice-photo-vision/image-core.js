@@ -1,3 +1,4 @@
+import {gridPage} from "./grid-page.js";
 
 // Small, bounded thumbnail analysis. No invented document corners or text.
 const lim=(v,a,b)=>Math.max(a,Math.min(b,v));
@@ -101,8 +102,8 @@ function warpPixels(src,proposal,maxSide=1440){
   const cx=p.reduce((s,q)=>s+q.x,0)/4,cy=p.reduce((s,q)=>s+q.y,0)/4;
   // Expand the proposed paper boundaries; avoid clipping ink at edges.
   // One uniform expansion preserves the quadrilateral, unlike per-corner clamping.
-  let expand=1.025;
-  for(const q of p){const dx=q.x-cx,dy=q.y-cy;
+  let expand=proposal.grid_verified?1:1.025;
+  if(!proposal.grid_verified)for(const q of p){const dx=q.x-cx,dy=q.y-cy;
    if(dx>0)expand=Math.min(expand,(w-1-cx)/dx);else if(dx<0)expand=Math.min(expand,-cx/dx);
    if(dy>0)expand=Math.min(expand,(h-1-cy)/dy);else if(dy<0)expand=Math.min(expand,-cy/dy);
   }
@@ -124,7 +125,7 @@ function warpPixels(src,proposal,maxSide=1440){
  const ax=b.x-a.x+g*b.x,bx=d.x-a.x+k*d.x,ay=b.y-a.y+g*b.y,by=d.y-a.y+k*d.y;
  const rot=[0,90,180,270].includes(proposal.rotation)?proposal.rotation:0;
  const dw=rot===90||rot===270?oh:ow,dh=rot===90||rot===270?ow:oh;
- const data=new Uint8Array(dw*dh*4);
+ const data=new Uint8Array(dw*dh*4);let missing=0;
  const clamp=(n,lo,hi)=>Math.min(hi,Math.max(lo,n));
  // Local paper brightness estimates, using bright quantile in coarse tiles.
  const nx=10,ny=12,tiles=new Float32Array(nx*ny),paperR=[],paperG=[],paperB=[];
@@ -143,13 +144,15 @@ function warpPixels(src,proposal,maxSide=1440){
  const balance=paperR.length>100?[pr,pg,pb].map(v=>clamp(1+(neutral/Math.max(1,v)-1)*.55,.92,1.10)):[1,1,1];
  for(let y=0;y<oh;y++)for(let x=0;x<ow;x++){
   const u=x/Math.max(1,ow-1),v=y/Math.max(1,oh-1),z=1+g*u+k*v;
-  const sx=clamp((ax*u+bx*v+a.x)/z,0,w-1),sy=clamp((ay*u+by*v+a.y)/z,0,h-1);
+  const rawX=(ax*u+bx*v+a.x)/z,rawY=(ay*u+by*v+a.y)/z;
+  const sx=clamp(rawX,0,w-1),sy=clamp(rawY,0,h-1);
   const ix=Math.floor(sx),iy=Math.floor(sy),fx=sx-ix,fy=sy-iy;
   const i00=(iy*w+ix)*4,i10=(iy*w+Math.min(w-1,ix+1))*4,i01=(Math.min(h-1,iy+1)*w+ix)*4,i11=(Math.min(h-1,iy+1)*w+Math.min(w-1,ix+1))*4;
   const tx=clamp(sx/w*nx-.5,0,nx-1),ty=clamp(sy/h*ny-.5,0,ny-1),tx0=Math.floor(tx),ty0=Math.floor(ty),tx1=Math.min(nx-1,tx0+1),ty1=Math.min(ny-1,ty0+1),px=tx-tx0,py=ty-ty0;
   const bg=(tiles[ty0*nx+tx0]*(1-px)+tiles[ty0*nx+tx1]*px)*(1-py)+(tiles[ty1*nx+tx0]*(1-px)+tiles[ty1*nx+tx1]*px)*py;
   const gain=clamp(231/bg,.96,1.70);
   const ox=rot===90?oh-1-y:rot===180?ow-1-x:rot===270?y:x,oy=rot===90?x:rot===180?oh-1-y:rot===270?ow-1-x:y,oi=(oy*dw+ox)*4;
+  if(proposal.grid_verified&&(rawX<0||rawX>w-1||rawY<0||rawY>h-1)){data.fill(255,oi,oi+4);missing++;continue;}
   for(let ch=0;ch<3;ch++){
    const value=((src.data[i00+ch]*(1-fx)+src.data[i10+ch]*fx)*(1-fy)+(src.data[i01+ch]*(1-fx)+src.data[i11+ch]*fx)*fy);
    // Shared local luminance gain and modest channel correction preserve ink colors.
@@ -158,11 +161,24 @@ function warpPixels(src,proposal,maxSide=1440){
   }
   data[oi+3]=255;
  }
- return {width:dw,height:dh,data,cropped:crop};
+ return {width:dw,height:dh,data,cropped:crop,missing_fraction:missing/(dw*dh)};
 }
 
 export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
+ // Use multiple printed grid lines for projective axes; four separately observed
+ // outer paper transitions determine the actual page extent. Never crop to table.
+ if(proposal.rotation===0||proposal.rotation==null){
+  const scan=gridPage(src);
+  if(scan&&validQuad(scan.corners.map(p=>({x:(p.x+35)/1.07,y:(p.y+35)/1.07})))&&
+   (!proposal.page_complete||!validQuad(proposal.corners)||scan.corners.every((p,i)=>Math.hypot(p.x-proposal.corners[i].x,p.y-proposal.corners[i].y)<=200))){
+   const candidate=warpPixels(src,{corners:scan.corners,page_complete:true,rotation:0,grid_verified:true},maxSide);
+   if(candidate.cropped&&candidate.missing_fraction<=.018){
+    const residual=lineAngle(thumbnail(candidate));
+    if(Math.abs(residual)<2)return {...lightSharpen(candidate),geometry_source:"grid_paper_edges",quality:"cropped",residual_degrees:residual,deskew_degrees:0,grid_lines:[scan.horizontal,scan.vertical]};
+   }
+  }
+ }
  const g=prepareGeometry(src,proposal);
  let out=warpPixels(src,g,maxSide);
  // Never rotate onto a synthetic white canvas. Use an actual page quadrilateral
