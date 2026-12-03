@@ -146,6 +146,27 @@ function telegramReportChunks(lines:string[],max=3500):string[]{
  return chunks;
 }
 
+
+function safeCopySource(destinations,ledger,d,i,parts,reviewer,approvedAt){
+ if(String(d.telegram_chat_id)!==String(reviewer)||Number(d.telegram_thread_id)!==0)return null;
+ const source=destinations.find(x=>String(x.telegram_chat_id).startsWith("-")&&x.active&&
+  Number.isFinite(Date.parse(x.updated_at))&&Date.parse(x.updated_at)<=Date.parse(approvedAt)&&
+  ledger.some(a=>Number(a.destination_id)===Number(x.destination_id)&&Number(a.album_index)===i&&a.status==="sent"));
+ if(!source)return null;
+ const a=ledger.find(a=>Number(a.destination_id)===Number(source.destination_id)&&Number(a.album_index)===i&&a.status==="sent");
+ const ids=a?.telegram_message_ids;
+ if(!Array.isArray(ids)||ids.length!==parts.length||!ids.every((n,j)=>Number.isSafeInteger(n)&&n>0&&(j===0||n>ids[j-1])))return null;
+ return {from_chat_id:source.telegram_chat_id,message_ids:ids};
+}
+async function parallelFiles(parts,download){
+ const files=new Array(parts.length).fill(null);
+ let cursor=0;
+ await Promise.all(Array.from({length:Math.min(4,parts.length)},async()=>{
+  while(cursor<parts.length){const j=cursor++;if(parts[j].edited_image_path)files[j]=await download(parts[j]);}
+ }));
+ return files;
+}
+
 async function deliverBatch(batchId:string,reviewer:string){
  const client=db();
  const {data:batch,error:be}=await client.from("bb_invoice_photo_review_batches").select("*")
@@ -158,7 +179,7 @@ async function deliverBatch(batchId:string,reviewer:string){
    throw Error("Unverified pictures cannot be delivered");
  const ordered=[...photos].sort(sortInvoice);
  const {data:destinations,error:de}=await client.from("bb_invoice_photo_destinations")
-  .select("destination_id,destination_label,telegram_chat_id,telegram_thread_id,active")
+  .select("destination_id,destination_label,telegram_chat_id,telegram_thread_id,active,updated_at")
   .eq("route_id",batch.route_id).eq("active",true).order("destination_id");
  if(de||!destinations?.length)throw Error("No delivery destinations configured");
  const privateOk=destinations.some((x:any)=>val(x.telegram_chat_id)===reviewer&&Number(x.telegram_thread_id)===0);
@@ -166,21 +187,19 @@ async function deliverBatch(batchId:string,reviewer:string){
  if(!privateOk||!groupOk)throw Error("Both a group/topic and your private chat must be mapped before delivery");
  const albums:Array<any[]>=[];
  for(let i=0;i<ordered.length;i+=10)albums.push(ordered.slice(i,i+10));
- for(const d of destinations){
-  for(let i=0;i<albums.length;i++){
-   const {error:insertError}=await client.from("bb_invoice_photo_delivery_albums")
-    .upsert({batch_id:batchId,destination_id:d.destination_id,album_index:i,status:"pending"},
-       {onConflict:"batch_id,destination_id,album_index",ignoreDuplicates:true});
-   if(insertError)throw insertError;
-  }
+ const plan=destinations.flatMap(d=>albums.map((_,i)=>({batch_id:batchId,destination_id:d.destination_id,album_index:i,status:"pending"})));
+ if(batch.status==="approved"){
+  const {error:insertError}=await client.from("bb_invoice_photo_delivery_albums").upsert(plan,{onConflict:"batch_id,destination_id,album_index",ignoreDuplicates:true});
+  if(insertError)throw insertError;
  }
  if(batch.status==="approved"){
  const {error:inProgress}=await client.from("bb_invoice_photo_review_batches").update({status:"delivering",delivery_started_at:new Date().toISOString(),delivery_error:null}).eq("batch_id",batchId).eq("status","approved");
  if(inProgress)throw inProgress;
  }
- const {data:ledger,error:le}=await client.from("bb_invoice_photo_delivery_albums").select("destination_id,album_index,status,updated_at").eq("batch_id",batchId).order("destination_id").order("album_index");
+ const {data:ledger,error:le}=await client.from("bb_invoice_photo_delivery_albums").select("destination_id,album_index,status,updated_at,telegram_message_ids").eq("batch_id",batchId).order("destination_id").order("album_index");
  if(le)throw le;
- const target=ledger?.find((r:any)=>r.status!=="sent");
+ if(!ledger||ledger.length!==plan.length||plan.some(p=>!ledger.some(a=>Number(a.destination_id)===Number(p.destination_id)&&Number(a.album_index)===p.album_index)))throw Error("Delivery mapping changed; administrator review required");
+ const target=ledger.find((r:any)=>r.status!=="sent");
  if(target?.status==="sending"){
    if(Date.now()-new Date(target.updated_at).getTime()<180000)return {ok:true,queued:true,completed:false};
    const {data:paused}=await client.from("bb_invoice_photo_review_batches").update({status:"failed",delivery_error:"An album delivery is uncertain. Verify the Telegram group before retrying."}).eq("batch_id",batchId).eq("status","delivering").select("batch_id");
@@ -213,8 +232,17 @@ async function deliverBatch(batchId:string,reviewer:string){
    try{
     const caption=(x:any)=>"🧾 "+val(x.invoice_no)+" • "+val(x.invoice_date);
     let result:any;
+    const copy=safeCopySource(destinations,ledger,d,i,parts,reviewer,batch.approved_at);
+    // Only copy a fully confirmed album from the same mapped group, with unchanged source mapping.
+    if(copy){
+      result=await tg("copyMessages",{...dst,...copy});
+      if(!Array.isArray(result))throw Error("Telegram copy response uncertain");
+      if(result.length===0)result=undefined; // no messages copied; upload normally
+      else {telegramAccepted=true;if(result.length!==parts.length)throw Error("Telegram copied only part of album; verify before retrying");}
+    }
     // The untouched path retains the original Telegram file IDs.
-    if(!parts.some((x:any)=>Boolean(x.edited_image_path))){
+    if(result!==undefined){/* already copied */}
+    else if(!parts.some((x:any)=>Boolean(x.edited_image_path))){
       if(parts.length===1)result=await tg("sendPhoto",{...dst,photo:parts[0].telegram_file_id,caption:caption(parts[0])});
       else result=await tg("sendMediaGroup",{...dst,media:parts.map((x:any)=>({type:"photo",media:x.telegram_file_id,caption:caption(x)}))});
     }else{
@@ -224,15 +252,20 @@ async function deliverBatch(batchId:string,reviewer:string){
       form.set("chat_id",val(d.telegram_chat_id));
       if(Number(d.telegram_thread_id)>0)form.set("message_thread_id",String(d.telegram_thread_id));
       const media:any[]=[];
+      const downloaded=await parallelFiles(parts,async(item:any)=>{
+        const {data:file,error:storageError}=await client.storage.from(EDIT_BUCKET).download(item.edited_image_path);
+        if(storageError||!file)throw Error("Edited invoice image unavailable; refusing to substitute original");
+        if(!file.size||file.size>6_000_000)throw Error("Edited invoice image exceeds allowed size");
+        return file;
+      });
       for(let j=0;j<parts.length;j++){
         const item=parts[j];
         if(!item.edited_image_path){
           media.push({type:"photo",media:item.telegram_file_id,caption:caption(item)});
           continue;
         }
-        const {data:file,error:storageError}=await client.storage.from(EDIT_BUCKET).download(item.edited_image_path);
-        if(storageError||!file)throw Error("Edited invoice image unavailable; refusing to substitute original");
-        if(!file.size||file.size>6_000_000)throw Error("Edited invoice image exceeds allowed size");
+        const file=downloaded[j];
+        if(!file)throw Error("Edited invoice download missing");
         const key="edited_"+j;
         form.append(key,file,key+".jpg");
         media.push({type:"photo",media:"attach://"+key,caption:caption(item)});
@@ -269,7 +302,7 @@ async function deliverBatch(batchId:string,reviewer:string){
     failed++;
     const message=e instanceof Error?e.message:"Unable to send album";
     // A transport timeout can be ambiguous: mark as sending, do not automatically duplicate.
-    const uncertain=telegramAccepted||/fetch failed|network|timeout|connection|internal server/i.test(message);
+    const uncertain=telegramAccepted||/fetch failed|network|timeout|connection|internal server|response uncertain/i.test(message);
     await client.from("bb_invoice_photo_delivery_albums").update({status:uncertain?"sending":"failed",error_text:message.slice(0,200),updated_at:new Date().toISOString()})
      .eq("batch_id",batchId).eq("destination_id",d.destination_id).eq("album_index",i);
     console.error("Invoice album delivery failed",message);
@@ -350,7 +383,7 @@ Deno.serve(async(req:Request)=>{
     try{batch=await getBatch(body.batch_id);}catch(e){return response({ok:true,empty:true,reason:e instanceof Error?e.message:"No review tasks"});}
     const {data,error}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,review_state,invoice_no,invoice_date,received_at,edited_image_path,vision_result").eq("review_batch_id",batch.batch_id).order("source_message_id",{ascending:true}).limit(300);
     if(error)throw error;
-    return response({ok:true,batch,items:(data||[]).map(({edited_image_path,vision_result,...rest}:any)=>({...rest,has_edit:!!edited_image_path,vision_reason:vision_result?.error||vision_result?.proposal?.reason||null,vision_geometry:vision_result?.geometry||null})),delivery_connected:false});
+    return response({ok:true,batch,items:(data||[]).map(({edited_image_path,vision_result,...rest}:any)=>({...rest,has_edit:!!edited_image_path,vision_reason:vision_result?.error||vision_result?.proposal?.reason||null,vision_geometry:vision_result?.geometry||null,image_quality:vision_result?.image_quality||null})),delivery_connected:true});
   }
   if(action==="approve"||action==="retry"){
     const batch=await getBatch(body.batch_id);
