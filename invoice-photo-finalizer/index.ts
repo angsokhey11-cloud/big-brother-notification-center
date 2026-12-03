@@ -187,6 +187,7 @@ Deno.serve(async(req:Request)=>{
      const ready=items?.filter((x:any)=>x.review_state==="ai_proposed"||x.review_state==="confirmed").length||0;
      const exceptions=items?.filter((x:any)=>x.review_state==="pending_review"&&x.vision_result)||[];
      const cropped=items?.filter((x:any)=>x.vision_result?.geometry==="perspective_crop").length||0;
+     const framed=items?.filter((x:any)=>x.vision_result?.scan_mode==="framed_original").length||0;
      const fullFrame=items?.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement").length||0;
      const deskewed=items?.filter((x:any)=>x.vision_result?.geometry==="deskewed_full_frame").length||0;
      const boundaryWarnings=items?.filter((x:any)=>["boundary_uncertain","deskewed_boundary_uncertain"].includes(x.vision_result?.image_quality))||[];
@@ -197,7 +198,7 @@ Deno.serve(async(req:Request)=>{
      const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
      const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Unusual handwritten date; independent AI check needs confirmation":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
      const details=exceptions.slice(0,12).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+description(x)).join("\n");
-     const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+cropped+" perspective crops; "+deskewed+" deskewed; "+fullFrame+" full-frame enhancements; "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+qualityNote+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
+     const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+framed+" framed original scans; "+(cropped-framed)+" other perspective crops; "+deskewed+" deskewed; "+fullFrame+" full-frame enhancements; "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+qualityNote+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
      const quick=usedAI&&count>0&&ready===count;
      const buttons:any[][]=[];
      if(quick)buttons.push([{text:fullFrame||originalFallback?"✅ Send incl. uncropped":"✅ Approve & Send",callback_data:"bbpic:"+b.batch_id+":"+noticeAt.getTime()}]);
