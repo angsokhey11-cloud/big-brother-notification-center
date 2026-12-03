@@ -28,6 +28,16 @@ async function visionCall(body:any){
  const data=await r.json().catch(()=>({error:"VISION_RESPONSE_UNAVAILABLE"}));
  return {http:r.status,...data};
 }
+
+// Only flag outliers when a strong date cluster exists. Older real invoices are valid.
+function dateOutliers(rows){
+ const dated=rows.filter(r=>["confirmed","ai_proposed"].includes(r.review_state)&&/^\d{4}-\d{2}-\d{2}$/.test(r.invoice_date||"")).map(r=>({...r,day:Date.parse(r.invoice_date+"T00:00:00Z")/86400000})).filter(r=>Number.isFinite(r.day));
+ if(dated.length<5)return [];
+ const days=dated.map(r=>r.day).sort((a,b)=>a-b),median=days[Math.floor(days.length/2)];
+ if(days.filter(d=>Math.abs(d-median)<=14).length/days.length<.75)return [];
+ return dated.filter(r=>r.review_state==="ai_proposed"&&!r.vision_result?.date_check&&Math.abs(r.day-median)>45);
+}
+
 async function processVision(client:any){
  const {data:batches,error}=await client.from("bb_invoice_photo_review_batches").select("batch_id,route_id,reviewer_telegram_user_id").eq("status","ai_processing").gt("expires_at",new Date().toISOString()).order("created_at").limit(1);
  if(error)throw error;
@@ -38,7 +48,7 @@ async function processVision(client:any){
  const {data:stale,error:staleError}=await client.from("bb_invoice_photo_queue").select("queue_id,review_state,vision_result,vision_started_at").eq("review_batch_id",b.batch_id).eq("status","processing").lt("vision_started_at",new Date(Date.now()-180000).toISOString());
  if(staleError)throw staleError;
  for(const r of stale||[]){
-  const patch=r.review_state==="ai_proposed"?{status:"pending",vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"CORRECTION_INTERRUPTED"}}:{status:"failed",vision_result:{provider:"gemini",error:"VISION_REQUEST_INTERRUPTED"}};
+  const patch=r.vision_result?.date_check==="running"?{status:"failed",review_state:"pending_review",vision_result:{...r.vision_result,date_check:"failed",error:"DATE_OUTLIER_REVIEW"}}:r.review_state==="ai_proposed"?{status:"pending",vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"CORRECTION_INTERRUPTED"}}:{status:"failed",vision_result:{provider:"gemini",error:"VISION_REQUEST_INTERRUPTED"}};
   const {error:e}=await client.from("bb_invoice_photo_queue").update(patch).eq("queue_id",r.queue_id).eq("status","processing").eq("vision_started_at",r.vision_started_at);
   if(e)throw e;
  }
@@ -97,6 +107,22 @@ async function processVision(client:any){
    const ready=rows.filter((r:any)=>r.review_state==="ai_proposed"&&r.status!=="processing"&&r.vision_result?.geometry!=="correction_pending").length;
    const exceptions=rows.filter((r:any)=>r.status==="failed").length;
    try{await tg("sendMessage",{chat_id:b.reviewer_telegram_user_id,text:"🤖 Invoice Vision progress\n"+(ready+exceptions)+"/"+rows.length+" finished · "+ready+" ready · "+exceptions+" exceptions. No need to resend your pictures."});}catch(_){}
+  }
+  return;
+ }
+ // A second independent reading for suspicious months, preserving the first proposal and crop.
+ const outliers=dateOutliers(rows).slice(0,2);
+ if(outliers.length){
+  for(const r of outliers){
+   try{const result=await visionCall({action:"verify_date",queue_id:r.queue_id});
+    if(!result.ok){
+     const {data:current}=await client.from("bb_invoice_photo_queue").select("status,review_state,vision_result").eq("queue_id",r.queue_id).maybeSingle();
+     if(current?.status==="pending"&&current.review_state==="ai_proposed"&&!current.vision_result?.date_check){
+      const {error:e}=await client.from("bb_invoice_photo_queue").update({status:"failed",review_state:"pending_review",vision_result:{...current.vision_result,date_check:"failed",error:"DATE_OUTLIER_REVIEW"}}).eq("queue_id",r.queue_id).eq("status","pending").eq("review_state","ai_proposed").is("vision_result->>date_check",null);
+      if(e)throw e;
+     }
+    }
+   }catch(_){/* persistent claim recovered by the next run */}
   }
   return;
  }
@@ -162,7 +188,7 @@ Deno.serve(async(req:Request)=>{
      const cropped=items?.filter((x:any)=>x.vision_result?.geometry==="perspective_crop").length||0;
      const fullFrame=items?.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement").length||0;
      const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
-     const description=(x:any)=>x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
+     const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Unusual handwritten date; independent AI check needs confirmation":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
      const details=exceptions.slice(0,12).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+description(x)).join("\n");
      const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+cropped+" perspective crops; "+fullFrame+" full-frame enhancements; "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
      try{
