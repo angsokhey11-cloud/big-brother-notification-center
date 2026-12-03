@@ -71,6 +71,7 @@ async function ensureTelegramCommands(){
    {command:"review",description:"Open picture review with date and number boxes"},
     {command:"reviewtransaction",description:"Open manual bank transaction review"},
    {command:"done",description:"Finish forwarding pictures and open review"},
+   {command:"retryai",description:"Retry failed AI pictures once (may incur API cost)"},
    {command:"cancel",description:"Discard the pending forwarded-photo batch"}
   ]}
  ];
@@ -894,6 +895,7 @@ async function replyToPrivateIdentity(m:any):Promise<boolean>{
      "🧪 <code>/phototest</code> — Send harmless tests to mapped destinations\n"+
      "📋 <code>/review</code> — Open photo review with two input boxes\n"+
      "✅ <code>/done</code> — Finish collecting forwarded photos\n"+
+     "🤖 <code>/retryai</code> — Retry eligible AI exceptions once (may incur API charges)\n"+
      "🗑 <code>/cancel</code> — Discard an unfinished batch\n"+
      "❓ <code>/help</code> — Show this list\n\n"+
      "Note: Private invoice intake works only when enabled in Telegram Manager. Original pictures are preserved; automatic crop and straighten are not connected yet."
@@ -992,8 +994,9 @@ async function invoicePhotoPrivate(m:any):Promise<boolean>{
  const user=val(m.from?.id),txt=val(m.text);
  const cmdDone=/^\/done(?:@\w+)?$/i.test(txt);
  const cmdCancel=/^\/cancel(?:@\w+)?$/i.test(txt);
+ const cmdRetryAI=/^\/retryai(?:@\w+)?$/i.test(txt);
  const forwardedPicture=Array.isArray(m.photo)&&m.photo.length>0&&!!(m.forward_origin||m.forward_date);
- if(!cmdDone&&!cmdCancel&&!forwardedPicture)return false;
+ if(!cmdDone&&!cmdCancel&&!cmdRetryAI&&!forwardedPicture)return false;
  if(!await allowed(user))return false;
  const client=db();
  const {data:route,error}=await client.from("bb_invoice_photo_routes").select("route_id,route_label").eq("source_chat_id",user)
@@ -1002,6 +1005,13 @@ async function invoicePhotoPrivate(m:any):Promise<boolean>{
  if(error)throw error;
  if(!route){
    await reply(m,"📸 Invoice Photo Organizer intake is not enabled yet. Check your private reviewer mapping in Telegram Manager.");
+   return true;
+ }
+ if(cmdRetryAI){
+   const {data,error:e}=await client.rpc("bb_invoice_photo_retry_ai",{p_reviewer:user,p_route_id:route.route_id});
+   if(e)throw e;
+   if(!data?.ok){await reply(m,"🤖 "+escape(val(data?.reason)||"No eligible pictures."));return true;}
+   await reply(m,"🤖 <b>"+Number(data.count)+" AI exceptions requeued.</b>\n"+Number(data.kept)+" successful pictures preserved. Retry may incur new API charges. Each eligible picture can be retried once. I will send the updated private summary when finished.");
    return true;
  }
  if(forwardedPicture){
