@@ -919,7 +919,7 @@ async function replyToPrivateIdentity(m:any):Promise<boolean>{
      "📸 <b>BIG BROTHER — Invoice Review</b>\n\n"+
      "Tap below to open the one-photo review screen with <b>Invoice Date</b> and <b>Invoice Number</b> boxes, plus <b>Save &amp; Next</b>.\n\n"+
      "If you have already forwarded your chosen photos, tap below to review them. If no batch is pending, the Mini App offers a harmless layout preview.",
-     {reply_markup:{inline_keyboard:[[{text:"📸 Open Invoice Review",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=crop-rotate-20261015"}}]]}}
+     {reply_markup:{inline_keyboard:[[{text:"📸 Open Invoice Review",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=gemini-pilot-20261203"}}]]}}
    );
    return true;
  }
@@ -1040,10 +1040,14 @@ async function invoicePhotoPrivate(m:any):Promise<boolean>{
      await reply(m,"📸 "+escape(val(data?.reason)||"No forwarded invoice photos to review."));
      return true;
    }
+   if(data.vision_mode==="pilot"){
+     await reply(m,"🤖 <b>"+Number(data.count)+" invoice pictures queued for Gemini Vision.</b>\nThe bot will recognize dates/numbers, improve original pictures and notify you when the batch summary is ready. Only exceptions need individual review. Nothing has been delivered yet.");
+     return true;
+   }
    const {error:markError}=await client.from("bb_invoice_photo_review_batches").update({review_notice_sent_at:new Date().toISOString()}).eq("batch_id",data.batch_id);
    if(markError)throw markError;
    await reply(m,"✅ <b>"+Number(data.count)+" invoice pictures ready for review</b>\nTap below, check both boxes for every invoice, then approve sending to your mapped destinations.",
-     {reply_markup:{inline_keyboard:[[{text:"📋 Open Invoice Review",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=crop-rotate-20261015"}}]]}});
+     {reply_markup:{inline_keyboard:[[{text:"📋 Open Invoice Review",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=gemini-pilot-20261203"}}]]}});
    return true;
  }
  return false;

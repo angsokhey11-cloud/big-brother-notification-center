@@ -52,7 +52,7 @@ kbd{background:#274361;border-radius:5px;padding:2px 5px;color:#e8f5ff}
 <body><main class="wrap">
 <div class="top"><span class="logo">📸 BIG BROTHER · INVOICE REVIEW</span><span class="pill" id="mode">Loading…</span></div>
 <h1>Review invoice pictures</h1>
-<p style="margin-top:0">Review each invoice, crop or rotate when needed, then enter its date and number and tap <strong>Save &amp; Next</strong>. Approved albums use saved edited pictures wherever available.</p>
+<p style="margin-top:0">Review only uncertain invoices when AI recognition is available. For manual corrections, enter the date and number and tap <strong>Save &amp; Next</strong>. Approved albums use saved edited pictures wherever available.</p>
 <div id="alert" class="msg hide" role="status" aria-live="polite"></div>
 <div id="loading" class="card">Checking your private Telegram review task…</div>
 <div id="empty" class="card hide">
@@ -128,7 +128,8 @@ async function call(action,args={},image=false,upload=null){
  if(image)return await res.blob();
  const data=await res.json();if(!data.ok)throw Error(data.error||"Request failed");return data;
 }
-function completed(){return items.filter(x=>x.review_state==="confirmed"&&x.invoice_no&&x.invoice_date).length}
+function itemReady(x){return ["confirmed","ai_proposed"].includes(x.review_state)&&x.invoice_no&&x.invoice_date}
+function completed(){return items.filter(itemReady).length}
 function setPhoto(src){if(blobUrl){URL.revokeObjectURL(blobUrl);blobUrl=null}if(src){blobUrl=src;el("photo").src=src;el("photo").classList.remove("hide");el("photoPlaceholder").classList.add("hide")}else{el("photo").classList.add("hide");el("photoPlaceholder").classList.remove("hide")}}
 let renderToken=0;
 function closeEditor(){
@@ -269,7 +270,7 @@ async function render(){
  const i=items[index];if(!i)return;
  el("editBar").classList.toggle("hide",preview||batch?.status!=="awaiting_review");
  el("counter").textContent="Picture "+(index+1)+" of "+items.length;
- el("reviewCount").textContent=completed()+" confirmed";
+ el("reviewCount").textContent=completed()+" ready";
  el("bar").style.width=Math.round(completed()/items.length*100)+"%";
  el("date").value=i.invoice_date||rememberedDate;
  el("number").value=i.invoice_no||"";
@@ -311,6 +312,7 @@ async function move(next){
   if(!el("form").reportValidity())return;
   await saveCurrent();
   if(next==="summary")readyToSummarize=true;
+  else if(Number(next)>0&&items.some(x=>x.review_state==="ai_proposed")){const pending=items.findIndex(x=>!itemReady(x));if(pending<0)readyToSummarize=true;else{index=pending;await render();}}
   else{
    index=Math.max(0,Math.min(items.length-1,index+Number(next)));
    await render();
@@ -333,7 +335,7 @@ async function move(next){
 function buildRangeSummary(rows){
  const perDate=new Map();
  for(const r of rows){
-  if(r.review_state!=="confirmed"||!/^\d{4}-\d{2}-\d{2}$/.test(r.invoice_date||"")||!/^\d{1,16}$/.test(r.invoice_no||""))continue;
+  if(!itemReady(r)||!/^\d{4}-\d{2}-\d{2}$/.test(r.invoice_date||"")||!/^\d{1,16}$/.test(r.invoice_no||""))continue;
   if(!perDate.has(r.invoice_date))perDate.set(r.invoice_date,[]);
   perDate.get(r.invoice_date).push(r);
  }
@@ -393,7 +395,7 @@ function renderRangeSummary(rows){
 
 function showSummary(){
  section("summary");clearStatus();
- const n=completed();el("completeCount").textContent=n+"/"+items.length+" checked";
+ const n=completed();el("completeCount").textContent=n+"/"+items.length+" ready";
  renderRangeSummary(items);
  const arr=[...items].sort((a,b)=>safe(a.invoice_date).localeCompare(safe(b.invoice_date))||
   safe(a.invoice_no).localeCompare(safe(b.invoice_no),undefined,{numeric:true})||
@@ -404,6 +406,8 @@ function showSummary(){
   const info=document.createElement("div");const strong=document.createElement("strong");
   strong.textContent=i.invoice_no||"Not reviewed";const small=document.createElement("span");small.textContent=i.invoice_date||"Date missing";
   info.append(strong,small);
+  if(i.review_state==="ai_proposed"){const ai=document.createElement("span");ai.textContent="AI recognized · batch approval required";info.append(ai);}
+  if(i.vision_reason){const reason=document.createElement("span");reason.textContent="AI: "+i.vision_reason;info.append(reason);}
   if(i.has_edit){const edited=document.createElement("span");edited.textContent="✂ Edited picture";info.append(edited);}
   const edit=document.createElement("button");edit.type="button";edit.textContent="Edit";
   edit.onclick=()=>{index=items.findIndex(x=>x===i);render()};
@@ -421,7 +425,7 @@ function showSummary(){
   :isCollecting?"Still collecting forwarded photos. Wait a moment or send /done privately to the bot."
   :isFailed?"Some albums did not reach their destinations. Already delivered albums are tracked separately. If the bot reports an uncertain send, contact admin before retrying."
   :ready?"After approval, the bot sends SAVED edited pictures when available and originals for untouched invoices, sorted by date and number. Originals remain untouched."
-  :"Complete the date and number for EVERY picture before approving.";
+  :"Resolve the remaining exceptions before approving. AI-ready pictures need no individual Save & Next.";
 }
 // Sticky date applies when the reviewer changes the field, including using a date picker.
 for(const eventName of ["input","change"])el("date").addEventListener(eventName,()=>{
@@ -451,7 +455,7 @@ el("backToReview").onclick=()=>render();
 el("approve").onclick=async()=>{
  if(busy||preview||!batch||completed()!==items.length||!items.length)return;
  const retry=batch.status==="failed";
- if(!retry&&!confirm("Approve ALL "+items.length+" reviewed invoices and send them to the mapped group/topic and your private chat?"))return;
+ if(!retry&&!confirm("Approve ALL "+items.length+" ready invoices and send them to the mapped group/topic and your private chat?"))return;
  busy=true;el("approve").disabled=true;el("approve").textContent="Sending albums…";clearStatus();
  let deliveryError="";
  try{
@@ -502,7 +506,7 @@ async function init(){
  try{
   const out=await call("load");
   if(out.empty||!out.items?.length){el("mode").textContent="No review task";section("empty");el("emptyText").textContent="No active invoice batch yet. Forward your chosen invoice photos to the bot privately. Then tap /done or wait for the automatic review message.";return}
-  batch=out.batch;items=out.items;index=items.findIndex(x=>x.review_state!=="confirmed");if(index<0)index=0;
+  batch=out.batch;items=out.items;index=items.findIndex(x=>!itemReady(x));if(index<0){index=0;showSummary();return;}
   // Resume the saved date when reopening an interrupted review.
   rememberedDate=items.slice(0,index).reverse().find(x=>x.invoice_date)?.invoice_date||
     items.find(x=>x.invoice_date)?.invoice_date||"";

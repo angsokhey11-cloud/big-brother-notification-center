@@ -4,6 +4,7 @@ const cors={"access-control-allow-origin":"https://angsokhey11-cloud.github.io",
 const response=(obj:unknown,status=200)=>Response.json(obj,{status,headers:cors});
 const val=(s:unknown)=>String(s??"").trim();
 const db=()=>createClient(Deno.env.get("SUPABASE_URL")||"",Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")||"",{auth:{persistSession:false}});
+const EDIT_BUCKET="bb-invoice-photo-edits";
 const bytes=new TextEncoder();
 async function hmac(key:Uint8Array|ArrayBuffer,data:string){
  const k=await crypto.subtle.importKey("raw",key,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
@@ -67,6 +68,12 @@ const tg=async(method:string,data:Record<string,unknown>)=>{
  if(!res.ok||b?.ok!==true)throw Error("Telegram "+method+" failed: "+val(b?.description).slice(0,140));
  return b.result;
 };
+const tgMultipart=async(method:string,form:FormData)=>{
+ const res=await fetch("https://api.telegram.org/bot"+botToken()+"/"+method,{method:"POST",body:form});
+ const result=await res.json().catch(()=>null);
+ if(!res.ok||result?.ok!==true)throw Error("Telegram "+method+" failed: "+val(result?.description).slice(0,140));
+ return result.result;
+};
 const sortInvoice=(a:any,b:any)=>val(a.invoice_date).localeCompare(val(b.invoice_date))||
  // BigInt preserves numeric ordering and leading zeros stay intact as strings.
  (BigInt(val(a.invoice_no))<BigInt(val(b.invoice_no))?-1:BigInt(val(a.invoice_no))>BigInt(val(b.invoice_no))?1:0)||
@@ -90,7 +97,7 @@ function invoiceRangeReport(rows:any[]):string[]{
   return day+"-"+(months[Number(m)-1]||m)+"-"+y;
  };
  const lines:string[]=["📊 BIG BROTHER — INVOICE RANGE SUMMARY",
-   "Confirmed invoice photos: "+rows.length,""];
+   "Approved invoice photos: "+rows.length,""];
  for(const date of [...byDate.keys()].sort()){
   const sorted=byDate.get(date)!.slice().sort((a,b)=>{
    const d=BigInt(a.invoice_no)-BigInt(b.invoice_no);
@@ -116,7 +123,7 @@ function invoiceRangeReport(rows:any[]):string[]{
     if(!group.numbers.has(n.toString()))skipped.push(String(n-group.start).padStart(2,"0"));
    }
    lines.push("  Range "+(i+1)+": "+group.first+"–"+group.last+" = "+String(group.end-group.start));
-   lines.push("  "+group.count+" reviewed invoice"+(group.count===1?"":"s")+" · Skip "+(skipped.length?skipped.join(", "):"None"));
+   lines.push("  "+group.count+" ready invoice"+(group.count===1?"":"s")+" · Skip "+(skipped.length?skipped.join(", "):"None"));
   }
   lines.push("");
  }
@@ -144,10 +151,10 @@ async function deliverBatch(batchId:string,reviewer:string){
  const {data:batch,error:be}=await client.from("bb_invoice_photo_review_batches").select("*")
   .eq("batch_id",batchId).eq("reviewer_telegram_user_id",reviewer).maybeSingle();
  if(be||!batch||!["approved","delivering","failed"].includes(batch.status))throw Error("Approved review batch not available");
- const {data:photos,error:pe}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,telegram_file_id,invoice_no,invoice_date,review_state")
+ const {data:photos,error:pe}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,telegram_file_id,edited_image_path,invoice_no,invoice_date,review_state")
    .eq("review_batch_id",batchId).order("source_message_id").limit(300);
  if(pe||!photos?.length)throw Error("No invoice photos in this batch");
- if(photos.some((x:any)=>x.review_state!=="confirmed"||!x.invoice_no||!x.invoice_date))
+ if(photos.some((x:any)=>!["confirmed","ai_proposed"].includes(x.review_state)||!x.invoice_no||!x.invoice_date))
    throw Error("Unverified pictures cannot be delivered");
  const ordered=[...photos].sort(sortInvoice);
  const {data:destinations,error:de}=await client.from("bb_invoice_photo_destinations")
@@ -190,11 +197,52 @@ async function deliverBatch(batchId:string,reviewer:string){
    if(Number(d.telegram_thread_id)>0)dst.message_thread_id=d.telegram_thread_id;
    let telegramAccepted=false;
    try{
-    // Original Telegram photo IDs: no redrawing, no cropping risk, no image blobs persisted.
     const caption=(x:any)=>"🧾 "+val(x.invoice_no)+" • "+val(x.invoice_date);
     let result:any;
-    if(parts.length===1)result=await tg("sendPhoto",{...dst,photo:parts[0].telegram_file_id,caption:caption(parts[0])});
-    else result=await tg("sendMediaGroup",{...dst,media:parts.map((x:any)=>({type:"photo",media:x.telegram_file_id,caption:caption(x)}))});
+    // The untouched path retains the original Telegram file IDs.
+    if(!parts.some((x:any)=>Boolean(x.edited_image_path))){
+      if(parts.length===1)result=await tg("sendPhoto",{...dst,photo:parts[0].telegram_file_id,caption:caption(parts[0])});
+      else result=await tg("sendMediaGroup",{...dst,media:parts.map((x:any)=>({type:"photo",media:x.telegram_file_id,caption:caption(x)}))});
+    }else{
+      // Telegram needs a new file upload for edited pixels; file IDs always refer to the original.
+      // Mixed albums can contain original file IDs and attached edited JPEGs in exact sorted order.
+      const form=new FormData();
+      form.set("chat_id",val(d.telegram_chat_id));
+      if(Number(d.telegram_thread_id)>0)form.set("message_thread_id",String(d.telegram_thread_id));
+      const media:any[]=[];
+      for(let j=0;j<parts.length;j++){
+        const item=parts[j];
+        if(!item.edited_image_path){
+          media.push({type:"photo",media:item.telegram_file_id,caption:caption(item)});
+          continue;
+        }
+        const {data:file,error:storageError}=await client.storage.from(EDIT_BUCKET).download(item.edited_image_path);
+        if(storageError||!file)throw Error("Edited invoice image unavailable; refusing to substitute original");
+        if(!file.size||file.size>6_000_000)throw Error("Edited invoice image exceeds allowed size");
+        const key="edited_"+j;
+        form.append(key,file,key+".jpg");
+        media.push({type:"photo",media:"attach://"+key,caption:caption(item)});
+      }
+      if(parts.length===1){
+        const single=parts[0];
+        if(single.edited_image_path){
+          form.set("photo","attach://edited_0");
+          form.set("caption",caption(single));
+          // For sendPhoto the uploaded image must be in the 'photo' multipart field.
+          const attachment=form.get("edited_0");
+          form.delete("edited_0");
+          if(!(attachment instanceof File))throw Error("Edited upload missing");
+          form.delete("photo");
+          form.append("photo",attachment,"invoice.jpg");
+          result=await tgMultipart("sendPhoto",form);
+        }else{
+          result=await tg("sendPhoto",{...dst,photo:single.telegram_file_id,caption:caption(single)});
+        }
+      }else{
+        form.set("media",JSON.stringify(media));
+        result=await tgMultipart("sendMediaGroup",form);
+      }
+    }
     telegramAccepted=true;
     const mids=(Array.isArray(result)?result:[result]).map((x:any)=>x?.message_id).filter((x:any)=>Number.isSafeInteger(x));
     const {error:okError}=await client.from("bb_invoice_photo_delivery_albums")
@@ -227,6 +275,12 @@ async function deliverBatch(batchId:string,reviewer:string){
    catch(e){console.warn("Private invoice range summary message failed",e instanceof Error?e.name:"unknown");}
   }
   await tg("sendMessage",{chat_id:reviewer,text:"✅ BIG BROTHER — Invoice photo albums delivered to your mapped group/topic and private chat. Temporary review files are now cleared."}).catch(()=>{});
+  // Edited photos are short-lived working copies; original Telegram photos remain untouched.
+  const editPaths=ordered.map((x:any)=>val(x.edited_image_path)).filter(Boolean);
+  if(editPaths.length){
+    const {error:removeError}=await client.storage.from(EDIT_BUCKET).remove(editPaths);
+    if(removeError)console.warn("Edited photo cleanup failed",removeError.name);
+  }
   const {error:cleanup}=await client.from("bb_invoice_photo_review_batches").delete().eq("batch_id",batchId);
   if(cleanup)throw cleanup;
   return {ok:true,completed:true,sent};
@@ -244,7 +298,8 @@ Deno.serve(async(req:Request)=>{
  if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
  if(req.method!=="POST")return response({error:"POST required"},405);
  try{
-  const body=await req.json().catch(()=>({}));
+  const form=(req.headers.get("content-type")||"").startsWith("multipart/form-data")?await req.formData():null;
+  const body=form?Object.fromEntries([...form.entries()].filter(([k])=>k!=="edited_image")):await req.json().catch(()=>({}));
   const user=await telegramUser(val(body.init_data)),client=db();
   const {data:admin,error:adminError}=await client.from("bb_telegram_assistant_admins").select("telegram_user_id").eq("telegram_user_id",user).maybeSingle();
   if(adminError||!admin)return response({error:"Private reviewer access required"},403);
@@ -263,9 +318,9 @@ Deno.serve(async(req:Request)=>{
   if(action==="load"){
     let batch;
     try{batch=await getBatch(body.batch_id);}catch(e){return response({ok:true,empty:true,reason:e instanceof Error?e.message:"No review tasks"});}
-    const {data,error}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,review_state,invoice_no,invoice_date,received_at").eq("review_batch_id",batch.batch_id).order("source_message_id",{ascending:true}).limit(300);
+    const {data,error}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,review_state,invoice_no,invoice_date,received_at,edited_image_path,vision_result").eq("review_batch_id",batch.batch_id).order("source_message_id",{ascending:true}).limit(300);
     if(error)throw error;
-    return response({ok:true,batch,items:data||[],delivery_connected:false});
+    return response({ok:true,batch,items:(data||[]).map(({edited_image_path,vision_result,...rest}:any)=>({...rest,has_edit:!!edited_image_path,vision_reason:vision_result?.error||vision_result?.proposal?.reason||null,vision_geometry:vision_result?.geometry||null})),delivery_connected:false});
   }
   if(action==="approve"||action==="retry"){
     const batch=await getBatch(body.batch_id);
@@ -281,8 +336,8 @@ Deno.serve(async(req:Request)=>{
       .select("review_state,invoice_no,invoice_date,confirmed_by_telegram_user_id")
       .eq("review_batch_id",batch.batch_id);
     if(pe)throw pe;
-    if(!photos?.length||photos.some((x:any)=>x.review_state!=="confirmed"||!x.invoice_no||!x.invoice_date||x.confirmed_by_telegram_user_id!==user))
-      return response({error:"Every invoice number and date must be confirmed by you before sending"},409);
+    if(!photos?.length||photos.some((x:any)=>!x.invoice_no||!x.invoice_date||!(x.review_state==="confirmed"&&x.confirmed_by_telegram_user_id===user||x.review_state==="ai_proposed"&&x.confirmed_by_telegram_user_id==null)))
+      return response({error:"Resolve all invoice exceptions before approving the batch"},409);
     const {data:destinations,error:de}=await client.from("bb_invoice_photo_destinations")
       .select("telegram_chat_id,telegram_thread_id").eq("route_id",batch.route_id).eq("active",true);
     if(de)throw de;
@@ -305,20 +360,54 @@ Deno.serve(async(req:Request)=>{
   if(!["collecting","awaiting_review"].includes(batch.status))return response({error:"Batch is not editable"},409);
   const itemId=Number(body.queue_id);
   if(!Number.isSafeInteger(itemId)||itemId<=0)return response({error:"Invalid invoice item"},400);
-  const {data:item,error:itemError}=await client.from("bb_invoice_photo_queue").select("queue_id,telegram_file_id").eq("review_batch_id",batch.batch_id).eq("route_id",batch.route_id).eq("queue_id",itemId).maybeSingle();
+  const {data:item,error:itemError}=await client.from("bb_invoice_photo_queue").select("queue_id,telegram_file_id,edited_image_path").eq("review_batch_id",batch.batch_id).eq("route_id",batch.route_id).eq("queue_id",itemId).maybeSingle();
   if(itemError||!item)return response({error:"Invoice picture not found"},404);
-  if(action==="photo")return await tgFile(item.telegram_file_id);
+  if(action==="photo"){
+    if(item.edited_image_path && body.original!==true){
+      const {data:edited,error:downloadError}=await client.storage.from(EDIT_BUCKET).download(item.edited_image_path);
+      if(downloadError||!edited)throw Error("Edited invoice picture is missing. Do not approve this batch.");
+      const content=await edited.arrayBuffer();
+      return new Response(content,{status:200,headers:{...cors,"content-type":"image/jpeg","content-length":String(content.byteLength),"x-content-type-options":"nosniff"}});
+    }
+    return await tgFile(item.telegram_file_id);
+  }
   if(batch.status!=="awaiting_review")return response({error:"Wait until photo collection has finished"},409);
   const no=val(body.invoice_no),date=val(body.invoice_date);
   if(!/^[0-9]{1,16}$/.test(no))return response({error:"Enter a numeric invoice number (keep leading zeros)"},400);
   if(!/^\d{4}-\d{2}-\d{2}$/.test(date))return response({error:"Choose an invoice date"},400);
   const valid=new Date(date+"T00:00:00Z");
   if(!Number.isFinite(valid.getTime())||valid.toISOString().slice(0,10)!==date)return response({error:"Invalid invoice date"},400);
+  const newFile=form?.get("edited_image")||null;
+  const resetOriginal=body.reset_original===true||body.reset_original==="true";
+  if(newFile&&resetOriginal)return response({error:"Cannot upload and reset the same picture"},400);
+  const oldPath=val(item.edited_image_path);
+  let uploadedPath="";
+  if(newFile){
+    if(!(newFile instanceof File)||newFile.type!=="image/jpeg"||newFile.size<100||newFile.size>5_000_000)
+      return response({error:"Edited picture must be a JPEG under 5 MB"},400);
+    const pixels=new Uint8Array(await newFile.arrayBuffer());
+    if(pixels[0]!==255||pixels[1]!==216||pixels[2]!==255)return response({error:"Edited image content is not a JPEG"},400);
+    uploadedPath=val(batch.batch_id)+"/"+itemId+"-"+crypto.randomUUID()+".jpg";
+    const {error:uploadError}=await client.storage.from(EDIT_BUCKET).upload(uploadedPath,newFile,{contentType:"image/jpeg",upsert:false});
+    if(uploadError)throw Error("Could not save edited picture: "+uploadError.message);
+  }
+  const updates:any={invoice_no:no,invoice_date:date,review_state:"confirmed",
+    confirmed_by_telegram_user_id:user,confirmed_at:new Date().toISOString()};
+  if(uploadedPath)updates.edited_image_path=uploadedPath;
+  else if(resetOriginal)updates.edited_image_path=null;
   const {data:updated,error:upError}=await client.from("bb_invoice_photo_queue")
-    .update({invoice_no:no,invoice_date:date,review_state:"confirmed",confirmed_by_telegram_user_id:user,confirmed_at:new Date().toISOString()})
-    .eq("queue_id",itemId).eq("review_batch_id",batch.batch_id).select("queue_id,invoice_no,invoice_date,review_state").maybeSingle();
-  if(upError)throw upError;
-  if(!updated)return response({error:"Item was changed or expired"},409);
-  return response({ok:true,item:updated});
+    .update(updates).eq("queue_id",itemId).eq("review_batch_id",batch.batch_id)
+    .select("queue_id,invoice_no,invoice_date,review_state,edited_image_path").maybeSingle();
+  if(upError||!updated){
+    if(uploadedPath)await client.storage.from(EDIT_BUCKET).remove([uploadedPath]);
+    if(upError)throw upError;
+    return response({error:"Item was changed or expired"},409);
+  }
+  if(oldPath&&(uploadedPath||resetOriginal)&&oldPath!==uploadedPath){
+    const {error:removeError}=await client.storage.from(EDIT_BUCKET).remove([oldPath]);
+    if(removeError)console.warn("Old edited invoice cleanup failed",removeError.name);
+  }
+  const {edited_image_path,...saved}=updated;
+  return response({ok:true,item:{...saved,has_edit:!!edited_image_path}});
  }catch(e){console.error("Private invoice review API failed",e instanceof Error?e.name:"unknown");return response({error:e instanceof Error?e.message:"Unable to process review request"},400);}
 });
