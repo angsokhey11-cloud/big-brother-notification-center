@@ -62,6 +62,20 @@ function validQuad(c){
  const area=c.reduce((s,p,i)=>s+p.x*c[(i+1)%4].y-p.y*c[(i+1)%4].x,0)/2;
  return area>=300000&&c.every((p,i)=>cross(p,c[(i+1)%4],c[(i+2)%4])>0);
 }
+// Compare the narrow disagreement strip, not just the corner distance.
+function tighterSupported(t,outer,inner){
+ const inside=(x,y,q)=>{for(let i=0;i<4;i++){const a=q[i],b=q[(i+1)%4];if((b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x)<0)return false;}return true;};
+ let removed=0,added=0,outside=0,ink=0;
+ for(let y=0;y<t.h;y+=1)for(let x=0;x<t.w;x+=1){
+  const nx=x/(t.w-1)*1000,ny=y/(t.h-1)*1000,a=inside(nx,ny,outer),b=inside(nx,ny,inner);
+  if(b&&!a){added++;continue;}if(!a||b)continue;
+  removed++;const i=(y*t.w+x)*3,r=t.d[i],g=t.d[i+1],bl=t.d[i+2];
+  if((r>=247&&g>=247&&bl>=247)||(r-g>14&&(r-bl>15||bl-g>8)))outside++;
+  if((r<140&&bl-r>20&&g-r>8)||(r>g+40&&r>bl+40&&g<140))ink++;
+ }
+ return removed>=30&&removed<=t.w*t.h*.10&&added<=removed*.10&&outside>=removed*.65&&ink<=removed*.005;
+}
+
 function prepareGeometry(src,proposal){
  const t=thumbnail(src),local=paperEdges(t);
  // Prefer complete AI boundary; use local detector only with four verified edges.
@@ -72,7 +86,7 @@ function prepareGeometry(src,proposal){
  // Independently corroborated edges take priority. Conflicting detections are
  // not permission to trim away a different portion of an accounting document.
  const conflict=ai&&localValid&&!agrees;
- const c=conflict?null:agrees?local:ai||(localValid?local:null);
+ const c=conflict?null:agrees?(tighterSupported(t,local,ai)?ai:local):ai||(localValid?local:null);
  return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===local?"local_edges":"ai_edges"):"full_frame"};
 }
 function lightSharpen(out){
