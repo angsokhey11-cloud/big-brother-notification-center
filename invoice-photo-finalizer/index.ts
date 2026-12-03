@@ -34,16 +34,53 @@ async function processVision(client:any){
  const b=batches?.[0];if(!b)return;
  const {data:route,error:re}=await client.from("bb_invoice_photo_routes").select("vision_mode,active").eq("route_id",b.route_id).maybeSingle();
  if(re)throw re;
- // Recover interrupted requests without repeating a possibly billed AI call.
- const {error:stale}=await client.from("bb_invoice_photo_queue").update({status:"failed",vision_result:{provider:"gemini",error:"VISION_REQUEST_INTERRUPTED"}}).eq("review_batch_id",b.batch_id).eq("status","processing").lt("vision_started_at",new Date(Date.now()-180000).toISOString());
- if(stale)throw stale;
+ // Recover interrupted requests. Never repeat a potentially billed recognition.
+ const {data:stale,error:staleError}=await client.from("bb_invoice_photo_queue").select("queue_id,review_state,vision_result,vision_started_at").eq("review_batch_id",b.batch_id).eq("status","processing").lt("vision_started_at",new Date(Date.now()-180000).toISOString());
+ if(staleError)throw staleError;
+ for(const r of stale||[]){
+  const patch=r.review_state==="ai_proposed"?{status:"pending",vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"CORRECTION_INTERRUPTED"}}:{status:"failed",vision_result:{provider:"gemini",error:"VISION_REQUEST_INTERRUPTED"}};
+  const {error:e}=await client.from("bb_invoice_photo_queue").update(patch).eq("queue_id",r.queue_id).eq("status","processing").eq("vision_started_at",r.vision_started_at);
+  if(e)throw e;
+ }
  if(!route?.active||route.vision_mode!=="pilot"){
-  await client.from("bb_invoice_photo_queue").update({status:"failed",vision_result:{provider:"gemini",error:"VISION_PAUSED"}}).eq("review_batch_id",b.batch_id).eq("review_state","pending_review").eq("status","pending");
+  const {error:e}=await client.from("bb_invoice_photo_queue").update({status:"failed",vision_result:{provider:"gemini",error:"VISION_PAUSED"}}).eq("review_batch_id",b.batch_id).eq("review_state","pending_review").eq("status","pending");
+  if(e)throw e;
+  const {data:pending,error:pe}=await client.from("bb_invoice_photo_queue").select("queue_id,vision_result").eq("review_batch_id",b.batch_id).eq("review_state","ai_proposed").eq("status","pending").eq("vision_result->>geometry","correction_pending");
+  if(pe)throw pe;
+  for(const r of pending||[]){const {error:e}=await client.from("bb_invoice_photo_queue").update({vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"VISION_PAUSED"}}).eq("queue_id",r.queue_id).eq("status","pending").eq("vision_result->>geometry","correction_pending");if(e)throw e;}
  }else{
-  const {data:jobs,error:qe}=await client.from("bb_invoice_photo_queue").select("queue_id").eq("review_batch_id",b.batch_id).eq("review_state","pending_review").eq("status","pending").is("vision_started_at",null).order("source_message_id").limit(6);
+  // A bounded rolling pool, rather than a single fixed six-photo round.
+  // Cron is the durable continuation; per-row atomic claims prevent repeated paid calls.
+  const deadline=Date.now()+38000;
+  const {data:jobs,error:qe}=await client.from("bb_invoice_photo_queue").select("queue_id,review_state,vision_result").eq("review_batch_id",b.batch_id).eq("status","pending").or("and(review_state.eq.pending_review,vision_started_at.is.null),and(review_state.eq.ai_proposed,vision_result->>geometry.eq.correction_pending)").order("source_message_id").limit(24);
   if(qe)throw qe;
-  const results=await Promise.allSettled((jobs||[]).map((j:any)=>visionCall({action:"process",queue_id:j.queue_id})));
-  const stop=results.some(x=>x.status==="fulfilled"&&["GEMINI_KEY_MISSING","GEMINI_HTTP_400","GEMINI_HTTP_401","GEMINI_HTTP_403","GEMINI_HTTP_429"].includes(x.value.error));
+  let cursor=0,stop=false;
+  async function lane(){
+   while(!stop&&Date.now()<deadline&&cursor<(jobs||[]).length){
+    const j=jobs[cursor++],action=j.review_state==="ai_proposed"?"correct":"process";
+    try{
+     const result=await visionCall({action,queue_id:j.queue_id});
+     if(action==="process"&&["GEMINI_KEY_MISSING","GEMINI_HTTP_400","GEMINI_HTTP_401","GEMINI_HTTP_403","GEMINI_HTTP_429"].includes(result.error))stop=true;
+     // Resource-limit response may arrive after a paid result: inspect the persisted phase before recovery.
+     if(result.http===546){
+      const {data:r}=await client.from("bb_invoice_photo_queue").select("review_state,status,vision_result,vision_started_at").eq("queue_id",j.queue_id).maybeSingle();
+      if(r?.status==="processing"){
+       const patch=r.review_state==="ai_proposed"?{status:"pending",vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"WORKER_RESOURCE_LIMIT"}}:{status:"failed",vision_result:{provider:"gemini",error:"VISION_REQUEST_INTERRUPTED"}};
+       await client.from("bb_invoice_photo_queue").update(patch).eq("queue_id",j.queue_id).eq("status","processing").eq("vision_started_at",r.vision_started_at);
+      }
+     }
+     // If recognition was saved, run correction separately, with no second Gemini call.
+     if(action==="process"&&result.geometry==="correction_pending"&&Date.now()<deadline){
+      const correction=await visionCall({action:"correct",queue_id:j.queue_id});
+      if(correction.http===546){
+       const {data:r}=await client.from("bb_invoice_photo_queue").select("review_state,status,vision_result,vision_started_at").eq("queue_id",j.queue_id).maybeSingle();
+       if(r?.review_state==="ai_proposed"&&r.status==="processing")await client.from("bb_invoice_photo_queue").update({status:"pending",vision_result:{...r.vision_result,geometry:"original",correction_error:true,correction_reason:"WORKER_RESOURCE_LIMIT"}}).eq("queue_id",j.queue_id).eq("status","processing").eq("vision_started_at",r.vision_started_at);
+      }
+     }
+    }catch(_){/* recovery checks the persistent claim; no automatic AI retry */}
+   }
+  }
+  await Promise.all(Array.from({length:3},()=>lane()));
   if(stop){
    const {error:pauseError}=await client.from("bb_invoice_photo_queue").update({status:"failed",vision_result:{provider:"gemini",error:"VISION_PROVIDER_UNAVAILABLE"}}).eq("review_batch_id",b.batch_id).eq("review_state","pending_review").eq("status","pending");
    if(pauseError)throw pauseError;
@@ -51,7 +88,18 @@ async function processVision(client:any){
  }
  const {data:rows,error:qe}=await client.from("bb_invoice_photo_queue").select("queue_id,source_message_id,review_state,status,invoice_no,invoice_date,vision_result,edited_image_path").eq("review_batch_id",b.batch_id).order("source_message_id").limit(150);
  if(qe)throw qe;
- if(!rows?.length||rows.some((r:any)=>r.status==="processing"||(r.review_state==="pending_review"&&r.status==="pending")))return;
+ if(!rows?.length)return;
+ if(rows.some((r:any)=>r.status==="processing"||(r.review_state==="pending_review"&&r.status==="pending")||(r.review_state==="ai_proposed"&&r.vision_result?.geometry==="correction_pending"))){
+  // Private progress at most once per two minutes; reuse the notice timestamp only while processing.
+  const now=new Date().toISOString(),cutoff=new Date(Date.now()-120000).toISOString();
+  const {data:claim}=await client.from("bb_invoice_photo_review_batches").update({review_notice_sent_at:now}).eq("batch_id",b.batch_id).eq("status","ai_processing").or("review_notice_sent_at.is.null,review_notice_sent_at.lt."+cutoff).select("batch_id");
+  if(claim?.length){
+   const ready=rows.filter((r:any)=>r.review_state==="ai_proposed"&&r.status!=="processing"&&r.vision_result?.geometry!=="correction_pending").length;
+   const exceptions=rows.filter((r:any)=>r.status==="failed").length;
+   try{await tg("sendMessage",{chat_id:b.reviewer_telegram_user_id,text:"🤖 Invoice Vision progress\n"+(ready+exceptions)+"/"+rows.length+" finished · "+ready+" ready · "+exceptions+" exceptions. No need to resend your pictures."});}catch(_){}
+  }
+  return;
+ }
  // Distinct photos with the same date and number require attention; never silently drop a financial document.
  const byKey=new Map<string,any[]>();
  for(const r of rows){if(!r.invoice_no||!r.invoice_date)continue;const k=r.invoice_date+"/"+BigInt(r.invoice_no).toString();if(!byKey.has(k))byKey.set(k,[]);byKey.get(k)!.push(r);}
@@ -113,9 +161,10 @@ Deno.serve(async(req:Request)=>{
      const exceptions=items?.filter((x:any)=>x.review_state==="pending_review"&&x.vision_result)||[];
      const cropped=items?.filter((x:any)=>x.vision_result?.geometry==="perspective_crop").length||0;
      const fullFrame=items?.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement").length||0;
+     const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
      const description=(x:any)=>x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
      const details=exceptions.slice(0,12).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+description(x)).join("\n");
-     const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+cropped+" perspective crops; "+fullFrame+" full-frame enhancements. Original pictures remain available.\n"+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
+     const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" ready; "+(count-ready)+" need attention.\n"+cropped+" perspective crops; "+fullFrame+" full-frame enhancements; "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
      try{
        await tg("sendMessage",{
          chat_id:b.reviewer_telegram_user_id,

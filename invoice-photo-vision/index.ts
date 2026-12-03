@@ -48,48 +48,57 @@ Deno.serve(async(req:Request)=>{
    return json({ok:result.proposal.invoice_no==="002260"&&result.proposal.invoice_date==="2026-11-28",model:MODEL,proposal:result.proposal,usage:result.usage});
   }catch(e){return json({error:e instanceof Error&&/^GEMINI_HTTP_\d+$/.test(e.message)?e.message:"GEMINI_SMOKE_FAILED"},502)}
  }
- if(body.action!=="process")return json({error:"Unsupported action"},400);
+ if(body.action!=="process"&&body.action!=="correct")return json({error:"Unsupported action"},400);
  const id=Number(body.queue_id);
  if(!Number.isSafeInteger(id)||id<1)return json({error:"Invalid queue item"},400);
- const client=db();let claimed:any=null,uploaded="";
+ const client=db();let claimed:any=null,uploaded="";const correction=body.action==="correct";
  try{
-  const {data:item,error:ie}=await client.from("bb_invoice_photo_queue").select("queue_id,route_id,review_batch_id,telegram_file_id,review_state,status").eq("queue_id",id).maybeSingle();
-  if(ie||!item||item.review_state!=="pending_review"||item.status!=="pending")return json({ok:false,skipped:true});
+  const {data:item,error:ie}=await client.from("bb_invoice_photo_queue").select("queue_id,route_id,review_batch_id,telegram_file_id,review_state,status,vision_result,vision_started_at,edited_image_path").eq("queue_id",id).maybeSingle();
+  if(ie||!item||item.status!=="pending"||(correction?(item.review_state!=="ai_proposed"||item.vision_result?.geometry!=="correction_pending"||item.edited_image_path):(item.review_state!=="pending_review"||item.vision_started_at)))return json({ok:false,skipped:true});
   const {data:batch,error:be}=await client.from("bb_invoice_photo_review_batches").select("batch_id,route_id,reviewer_telegram_user_id,status,expires_at").eq("batch_id",item.review_batch_id).eq("route_id",item.route_id).eq("status","ai_processing").gt("expires_at",new Date().toISOString()).maybeSingle();
   if(be||!batch)return json({ok:false,skipped:true});
   const {data:route,error:re}=await client.from("bb_invoice_photo_routes").select("route_id").eq("route_id",batch.route_id).eq("active",true).eq("vision_mode","pilot").eq("source_chat_id",batch.reviewer_telegram_user_id).eq("reviewer_telegram_user_id",batch.reviewer_telegram_user_id).eq("source_thread_id",0).eq("intake_mode","private_forward_only").maybeSingle();
   const {data:admin,error:ae}=await client.from("bb_telegram_assistant_admins").select("telegram_user_id").eq("telegram_user_id",batch.reviewer_telegram_user_id).maybeSingle();
   if(re||ae||!route||!admin)return json({error:"Private route authorization required"},403);
   const started=new Date().toISOString();
+  if(correction){
+   const meta=item.vision_result;
+   const {data:cl,error:ce}=await client.from("bb_invoice_photo_queue").update({status:"processing",vision_started_at:started,vision_result:{...meta,geometry:"correction_running"}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","pending").eq("review_state","ai_proposed").eq("vision_result->>geometry","correction_pending").select("queue_id");
+   if(ce)throw ce;if(!cl?.length)return json({ok:false,skipped:true});
+   claimed={id,started,batch:batch.batch_id,meta};
+   const photo=await image(item.telegram_file_id);
+   if(photo.sha256!==meta.sha256)throw Error("PHOTO_CHANGED");
+   if(photo.mime!=="image/jpeg")throw Error("CORRECTION_FORMAT");
+   const decoded=jpeg.decode(photo.bytes,{useTArray:true,formatAsRGBA:true,maxResolutionInMP:8,maxMemoryUsageInMB:100});
+   const edited=correctPixels(decoded,meta.proposal,1100);
+   const jpg=jpeg.encode(edited,90).data;
+   if(!jpg.length||jpg.length>5_000_000)throw Error("EDIT_SIZE");
+   uploaded=batch.batch_id+"/"+id+"-vision-"+crypto.randomUUID()+".jpg";
+   const {error:se}=await client.storage.from("bb-invoice-photo-edits").upload(uploaded,jpg,{contentType:"image/jpeg",upsert:false});
+   if(se)throw se;
+   const geometry=edited.cropped?"perspective_crop":"full_frame_enhancement";
+   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
+   if(ue||!updated?.length)throw Error("EDIT_NOT_SAVED");
+   uploaded="";
+   return json({ok:true,ready:true,geometry});
+  }
   const {data:cl,error:ce}=await client.from("bb_invoice_photo_queue").update({status:"processing",vision_started_at:started}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","pending").eq("review_state","pending_review").is("vision_started_at",null).select("queue_id");
   if(ce)throw ce;if(!cl?.length)return json({ok:false,skipped:true});
   claimed={id,started,batch:batch.batch_id};
   const photo=await image(item.telegram_file_id);
   const result=await gemini(key,[{inlineData:{mimeType:photo.mime,data:photo.data}},{text:"Read this original invoice photo. Return only the requested structured metadata."}]);
   const proposal=result.proposal;
-  let geometry="original",correctionError=false;
-  if(photo.mime==="image/jpeg"&&!proposal.needs_review){
-   try{
-    const decoded=jpeg.decode(photo.bytes,{useTArray:true,formatAsRGBA:true,maxResolutionInMP:8,maxMemoryUsageInMB:100});
-    const edited=correctPixels(decoded,proposal);
-    const jpg=jpeg.encode(edited,91).data;
-    if(!jpg.length||jpg.length>5_000_000)throw Error("EDIT_SIZE");
-    uploaded=batch.batch_id+"/"+id+"-vision-"+crypto.randomUUID()+".jpg";
-    const {error:se}=await client.storage.from("bb-invoice-photo-edits").upload(uploaded,jpg,{contentType:"image/jpeg",upsert:false});
-    if(se)throw se;
-    geometry=edited.cropped?"perspective_crop":"full_frame_enhancement";
-   }catch(_){correctionError=true;uploaded="";}
-  }
-  // A missing or failed correction is visible in the pilot summary; original stays intact.
-  const meta={provider:"gemini",model:MODEL,sha256:photo.sha256,proposal,usage:result.usage,geometry,correction_error:correctionError};
+  // Commit the paid result before any image decoding or encoding.
   const ready=!proposal.needs_review;
-  const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:ready?"pending":"failed",review_state:ready?"ai_proposed":"pending_review",invoice_no:proposal.invoice_no,invoice_date:proposal.invoice_date,vision_result:meta,...(uploaded?{edited_image_path:uploaded}:{})}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).select("queue_id");
+  const geometry=ready&&photo.mime==="image/jpeg"?"correction_pending":"original";
+  const meta={provider:"gemini",model:MODEL,sha256:photo.sha256,proposal,usage:result.usage,geometry,recognized_at:new Date().toISOString(),correction_error:ready&&photo.mime!=="image/jpeg"};
+  const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:ready?"pending":"failed",review_state:ready?"ai_proposed":"pending_review",invoice_no:proposal.invoice_no,invoice_date:proposal.invoice_date,vision_result:meta}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).select("queue_id");
   if(ue||!updated?.length)throw Error("VISION_RESULT_NOT_SAVED");
   return json({ok:true,ready,geometry,usage:result.usage});
  }catch(e){
   if(uploaded)await client.storage.from("bb-invoice-photo-edits").remove([uploaded]).catch(()=>{});
   const reason=e instanceof Error&&/^GEMINI_HTTP_\d+$/.test(e.message)?e.message:"VISION_PROCESSING_FAILED";
-  if(claimed)await client.from("bb_invoice_photo_queue").update({status:"failed",vision_result:{provider:"gemini",model:MODEL,error:reason}}).eq("queue_id",claimed.id).eq("review_batch_id",claimed.batch).eq("vision_started_at",claimed.started).eq("status","processing");
+  if(claimed)await client.from("bb_invoice_photo_queue").update(correction?{status:"pending",vision_result:{...claimed.meta,geometry:"original",correction_error:true,correction_reason:reason}}:{status:"failed",vision_result:{provider:"gemini",model:MODEL,error:reason}}).eq("queue_id",claimed.id).eq("review_batch_id",claimed.batch).eq("vision_started_at",claimed.started).eq("status","processing");
   console.warn("Invoice Vision job failed",reason);
   return json({error:reason},502);
  }
