@@ -64,7 +64,13 @@ export function gridPage(src){
   if(values.length<14)return null;
   values.sort((a,b)=>a-b);const median=values[Math.floor(values.length/2)],agree=values.filter(v=>Math.abs(v-median)<.055);
   if(agree.length<values.length*.65||agree.length<14)return null;
-  return {v:median+dir*.015,n:agree.length};
+  // Use the measured page extent rather than adding a fixed overscan.
+  // Only tighten exceptionally coherent edges; retain the former safety
+  // margin where the paper is curved, shadowed, or poorly observed.
+  const q1=agree[Math.floor((agree.length-1)*.25)],q3=agree[Math.floor((agree.length-1)*.75)];
+  const strong=agree.length>=22&&q3-q1<=.025;
+  const padding=strong?.004:.015;
+  return {v:median+dir*padding,n:agree.length};
  }
  const top=edge(0),right=edge(1),bottom=edge(2),left=edge(3);
  if(!top||!right||!bottom||!left)return null;
