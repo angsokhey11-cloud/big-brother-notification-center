@@ -2,42 +2,40 @@
 // Small, bounded thumbnail analysis. No invented document corners or text.
 const lim=(v,a,b)=>Math.max(a,Math.min(b,v));
 function thumbnail(src){
- const w=src.width,h=src.height,s=Math.min(1,260/Math.max(w,h)),tw=Math.round(w*s),th=Math.round(h*s),d=new Uint8Array(tw*th*3);
+ const w=src.width,h=src.height,s=Math.min(1,320/Math.max(w,h)),tw=Math.round(w*s),th=Math.round(h*s),d=new Uint8Array(tw*th*3);
  for(let y=0;y<th;y++)for(let x=0;x<tw;x++){
   const i=(Math.min(h-1,Math.floor((y+.5)*h/th))*w+Math.min(w-1,Math.floor((x+.5)*w/tw)))*4,j=(y*tw+x)*3;
   d[j]=src.data[i];d[j+1]=src.data[i+1];d[j+2]=src.data[i+2];
  }return {w:tw,h:th,d};
 }
 function paperEdges(t){
- const {w,h,d}=t;
- const warm=(x,y)=>{const i=(y*w+x)*3;return d[i]-d[i+1]>23&&d[i]-d[i+2]>29&&d[i]>90;};
- // Look for a warm exterior run and non-warm paper immediately inside.
+ const {w,h,d}=t,ext=new Uint8Array(w*h),light=new Uint8Array(w*h);
+ for(let i=0;i<w*h;i++){const r=d[i*3],g=d[i*3+1],b=d[i*3+2];ext[i]=+(r>=247&&g>=247&&b>=247||r-g>14&&(r-b>15||b-g>8));light[i]=+(r>130&&g>145&&b>140&&Math.abs(r-g)<25&&Math.abs(g-b)<45&&!ext[i]);}
+ const med=a=>a.sort((a,b)=>a-b)[Math.floor(a.length/2)];
  function scan(side){
-  const vert=side===0||side===2,n=vert?w:h,len=vert?h:w,pts=[];
+  const vert=side%2===0,n=vert?w:h,len=vert?h:w,pts=[];
   for(let i=Math.ceil(n*.12);i<n*.88;i+=2){
-   const at=j=>vert?warm(i,side===0?j:len-1-j):warm(side===3?j:len-1-j,i);
-   if(!at(0)||!at(1)||!at(2))continue;
-   let j=3;
-   for(;j<Math.min(len*.28,len-5);j++){
-    if(!at(j)&&!at(j+1)&&!at(j+2)&&!at(j+3)&&!at(j+4))break;
+   const idx=j=>vert?(side===0?j:len-1-j)*w+i:i*w+(side===3?j:len-1-j);
+   let outside=0;
+   for(let j=1;j<Math.min(len*.25,len-11);j++){
+    outside+=ext[idx(j-1)];if(j<2||outside/j<.72)continue;
+    let prev=0,inside=0;for(let k=Math.max(0,j-5);k<j;k++)prev+=ext[idx(k)];for(let k=j;k<j+10;k++)inside+=light[idx(k)];
+    if(prev/Math.min(5,j)>=.6&&inside>=5){pts.push([i,side===0||side===3?j:len-1-j]);break;}
    }
-   if(j>=Math.min(len*.28,len-5))continue;
-   pts.push([i,side===0||side===3?j:len-1-j]);
   }
-  if(pts.length<Math.max(8,n*.15))return null;
-  // Robust median slope from distributed pairs then median intercept.
-  const slopes=[];for(let a=0;a<pts.length;a+=3)for(let b=a+4;b<pts.length;b+=5)if(pts[b][0]-pts[a][0]>n*.18)slopes.push((pts[b][1]-pts[a][1])/(pts[b][0]-pts[a][0]));
-  if(!slopes.length)return null;slopes.sort((a,b)=>a-b);
-  const m=slopes[Math.floor(slopes.length/2)];if(Math.abs(m)>.28)return null;
-  const ints=pts.map(p=>p[1]-m*p[0]).sort((a,b)=>a-b),k=ints[Math.floor(ints.length/2)];
-  if(pts.filter(p=>Math.abs(p[1]-m*p[0]-k)<=3).length<pts.length*.82)return null;
-  return {m,k};
+  if(pts.length<Math.max(10,n*.19))return null;
+  let best=[];
+  for(let a=0;a<pts.length;a+=3)for(let b=a+4;b<pts.length;b+=3){
+   if(pts[b][0]-pts[a][0]<n*.22)continue;const m=(pts[b][1]-pts[a][1])/(pts[b][0]-pts[a][0]);if(Math.abs(m)>.30)continue;const k=pts[a][1]-m*pts[a][0];
+   const hit=pts.filter(p=>Math.abs(p[1]-m*p[0]-k)<=2.6);if(hit.length>best.length)best=hit;
+  }
+  if(best.length<pts.length*.65||best.length<n*.20||best.at(-1)[0]-best[0][0]<n*.48)return null;
+  const slopes=[];for(let a=0;a<best.length;a+=2)for(let b=a+2;b<best.length;b+=3)if(best[b][0]-best[a][0]>n*.20)slopes.push((best[b][1]-best[a][1])/(best[b][0]-best[a][0]));
+  if(!slopes.length)return null;const m=med(slopes),k=med(best.map(p=>p[1]-m*p[0]));return {m,k};
  }
- const a=scan(0),b=scan(1),c=scan(2),e=scan(3);
- if(!a||!b||!c||!e)return null;
- const meet=(horizontal,vertical)=>{const x=(vertical.m*horizontal.k+vertical.k)/(1-vertical.m*horizontal.m);return{x,y:horizontal.m*x+horizontal.k};};
- const pts=[meet(a,e),meet(a,b),meet(c,b),meet(c,e)];
- if(pts.some(p=>p.x<1||p.x>w-2||p.y<1||p.y>h-2))return null;
+ const a=scan(0),b=scan(1),c=scan(2),e=scan(3);if(!a||!b||!c||!e)return null;
+ const meet=(h,v)=>{const x=(v.m*h.k+v.k)/(1-v.m*h.m);return {x,y:h.m*x+h.k};};
+ const pts=[meet(a,e),meet(a,b),meet(c,b),meet(c,e)];if(pts.some(p=>p.x<0||p.x>w-1||p.y<0||p.y>h-1))return null;
  return pts.map(p=>({x:p.x/(w-1)*1000,y:p.y/(h-1)*1000}));
 }
 function lineAngle(t){
@@ -71,22 +69,11 @@ function prepareGeometry(src,proposal){
  // Refine the model's boundary only when independent pixel edges closely agree.
  const localValid=validQuad(local);
  const agrees=ai&&localValid&&ai.every((p,i)=>Math.hypot(p.x-local[i].x,p.y-local[i].y)<=35);
- const c=agrees?local:ai||(localValid?local:null);
+ // Independently corroborated edges take priority. Conflicting detections are
+ // not permission to trim away a different portion of an accounting document.
+ const conflict=ai&&localValid&&!agrees;
+ const c=conflict?null:agrees?local:ai||(localValid?local:null);
  return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===local?"local_edges":"ai_edges"):"full_frame"};
-}
-function deskewSafe(out,angle,maxSide){
- if(!angle)return out;
- const {width:w,height:h,data:src}=out,a=-angle*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
- const rw=Math.ceil(Math.abs(w*c)+Math.abs(h*s)),rh=Math.ceil(Math.abs(h*c)+Math.abs(w*s)),scale=Math.min(1,maxSide/Math.max(rw,rh));
- const dw=Math.round(rw*scale),dh=Math.round(rh*scale),data=new Uint8Array(dw*dh*4);data.fill(255);
- for(let y=0;y<dh;y++)for(let x=0;x<dw;x++){
-  const dx=(x-(dw-1)/2)/scale,dy=(y-(dh-1)/2)/scale;
-  const sx=dx*c+dy*s+(w-1)/2,sy=-dx*s+dy*c+(h-1)/2;
-  if(sx<0||sy<0||sx>w-1||sy>h-1)continue;
-  const ix=Math.floor(sx),iy=Math.floor(sy),fx=sx-ix,fy=sy-iy,i=(iy*w+ix)*4,j=(y*dw+x)*4,i1=(iy*w+Math.min(w-1,ix+1))*4,i2=(Math.min(h-1,iy+1)*w+ix)*4,i3=(Math.min(h-1,iy+1)*w+Math.min(w-1,ix+1))*4;
-  for(let ch=0;ch<3;ch++)data[j+ch]=Math.round((src[i+ch]*(1-fx)+src[i1+ch]*fx)*(1-fy)+(src[i2+ch]*(1-fx)+src[i3+ch]*fx)*fy);
- }
- return {...out,width:dw,height:dh,data,deskew_degrees:angle};
 }
 function lightSharpen(out){
  const {width:w,height:h,data}=out,prev=new Uint8Array(data);
@@ -113,7 +100,13 @@ function warpPixels(src,proposal,maxSide=1440){
   const p=corners.map(q=>({x:q.x*(w-1)/1000,y:q.y*(h-1)/1000}));
   const cx=p.reduce((s,q)=>s+q.x,0)/4,cy=p.reduce((s,q)=>s+q.y,0)/4;
   // Expand the proposed paper boundaries; avoid clipping ink at edges.
-  const padded=p.map(q=>({x:Math.min(w-1,Math.max(0,cx+(q.x-cx)*1.025)),y:Math.min(h-1,Math.max(0,cy+(q.y-cy)*1.025))}));
+  // One uniform expansion preserves the quadrilateral, unlike per-corner clamping.
+  let expand=1.025;
+  for(const q of p){const dx=q.x-cx,dy=q.y-cy;
+   if(dx>0)expand=Math.min(expand,(w-1-cx)/dx);else if(dx<0)expand=Math.min(expand,-cx/dx);
+   if(dy>0)expand=Math.min(expand,(h-1-cy)/dy);else if(dy<0)expand=Math.min(expand,-cy/dy);
+  }
+  const padded=p.map(q=>({x:cx+(q.x-cx)*expand,y:cy+(q.y-cy)*expand}));
   const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
   const pw=(dist(padded[0],padded[1])+dist(padded[3],padded[2]))/2,ph=(dist(padded[0],padded[3])+dist(padded[1],padded[2]))/2;
   if(pw>0.48*w&&ph>0.48*h&&pw/ph>0.45&&pw/ph<2.25){pts=padded;crop=true}
@@ -172,11 +165,10 @@ export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
  const g=prepareGeometry(src,proposal);
  let out=warpPixels(src,g,maxSide);
- // A perspective warp can leave residual tilt if the proposed corners are imprecise.
- // Re-measure the actual printed grid after the warp and keep every visible pixel.
+ // Never rotate onto a synthetic white canvas. Use an actual page quadrilateral
+ // for small-angle perspective correction. If the grid remains tilted, flag it.
  const residual=lineAngle(thumbnail(out));
- const angle=residual||(!out.cropped&&(!g.rotation||g.rotation===180)?g.angle:0);
- if(angle)out=deskewSafe(out,angle,maxSide);
+ const quality=out.cropped&&Math.abs(residual)<2?"cropped":"boundary_uncertain";
  out=lightSharpen(out);
- return {...out,geometry_source:out.cropped?g.source:"full_frame",quality:out.cropped?"cropped":out.deskew_degrees?"deskewed_boundary_uncertain":"boundary_uncertain"};
+ return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,residual_degrees:residual,deskew_degrees:0};
 }

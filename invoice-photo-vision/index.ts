@@ -92,7 +92,7 @@ Deno.serve(async(req:Request)=>{
    const {error:se}=await client.storage.from("bb-invoice-photo-edits").upload(uploaded,jpg,{contentType:"image/jpeg",upsert:false});
    if(se)throw se;
    const geometry=edited.cropped?"perspective_crop":edited.deskew_degrees?"deskewed_full_frame":"full_frame_enhancement";
-   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:2,image_quality:edited.quality,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
+   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:3,image_quality:edited.quality,residual_degrees:edited.residual_degrees||0,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
    if(ue||!updated?.length)throw Error("EDIT_NOT_SAVED");
    uploaded="";
    return json({ok:true,ready:true,geometry});
