@@ -1,0 +1,4 @@
+select cron.schedule('bb_invoice_photo_album_delivery_v1','15 seconds',$job$
+select net.http_post(url:='https://sjfhlaclgmkwwofzstok.supabase.co/functions/v1/bb-invoice-photo-review',headers:=jsonb_build_object('Content-Type','application/json','X-Telegram-Bot-Api-Secret-Token',(select secret from public.bb_telegram_inbound_config where config_key='telegram_main')),body:='{"action":"delivery_tick"}'::jsonb,timeout_milliseconds:=120000)
+where exists(select 1 from public.bb_invoice_photo_review_batches b where b.status in ('approved','delivering') and b.expires_at>now() and not exists(select 1 from public.bb_invoice_photo_delivery_albums a where a.batch_id=b.batch_id and a.status='sending' and a.updated_at>now()-interval '3 minutes'));
+$job$);
