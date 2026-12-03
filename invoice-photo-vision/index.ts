@@ -92,9 +92,10 @@ Deno.serve(async(req:Request)=>{
    const {error:se}=await client.storage.from("bb-invoice-photo-edits").upload(uploaded,jpg,{contentType:"image/jpeg",upsert:false});
    if(se)throw se;
    const geometry=edited.cropped?"perspective_crop":edited.deskew_degrees?"deskewed_full_frame":"full_frame_enhancement";
-   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:4,image_quality:edited.quality,residual_degrees:edited.residual_degrees||0,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
+   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:5,geometry_reason:edited.geometry_reason,image_quality:edited.quality,residual_degrees:edited.residual_degrees||0,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
    if(ue||!updated?.length)throw Error("EDIT_NOT_SAVED");
    uploaded="";
+   console.info("Invoice edit outcome",JSON.stringify({batch:batch.batch_id,queue_id:id,engine:5,geometry,reason:edited.geometry_reason,source:edited.geometry_source,input:[decoded.width,decoded.height],output:[edited.width,edited.height],residual:edited.residual_degrees}));
    return json({ok:true,ready:true,geometry});
   }
   const {data:cl,error:ce}=await client.from("bb_invoice_photo_queue").update({status:"processing",vision_started_at:started}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","pending").eq("review_state","pending_review").is("vision_started_at",null).select("queue_id");

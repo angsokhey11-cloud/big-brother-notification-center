@@ -76,6 +76,23 @@ function tighterSupported(t,outer,inner){
  return removed>=30&&removed<=t.w*t.h*.10&&added<=removed*.10&&outside>=removed*.65&&ink<=removed*.005;
 }
 
+// Preserve both nearby boundary estimates without choosing a potentially clipped one.
+function safeEnvelope(local,ai){
+ if(!validQuad(local)||!validQuad(ai)||local.some((p,i)=>Math.hypot(p.x-ai[i].x,p.y-ai[i].y)>100))return null;
+ const lines=local.map((p,i)=>{
+  const q=local[(i+1)%4],dx=q.x-p.x,dy=q.y-p.y,len=Math.hypot(dx,dy),nx=-dy/len,ny=dx/len;
+  const k=nx*p.x+ny*p.y;
+  const shifted=Math.min(k,...ai.map(a=>nx*a.x+ny*a.y));
+  return {nx,ny,k:shifted};
+ });
+ const out=lines.map((b,i)=>{const a=lines[(i+3)%4],det=a.nx*b.ny-a.ny*b.nx;return {x:(a.k*b.ny-a.ny*b.k)/det,y:(a.nx*b.k-a.k*b.nx)/det};});
+ if(!validQuad(out)||!out.every((p,i)=>Math.hypot(p.x-local[i].x,p.y-local[i].y)<=100))return null;
+ const area=q=>q.reduce((s,p,i)=>s+p.x*q[(i+1)%4].y-p.y*q[(i+1)%4].x,0)/2;
+ if(area(out)>area(local)*1.18||area(out)>area(ai)*1.18||area(out)>950000)return null;
+ const contains=p=>out.every((a,i)=>{const b=out[(i+1)%4];return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)>=-0.00001;});
+ return [...local,...ai].every(contains)?out:null;
+}
+
 function prepareGeometry(src,proposal){
  const t=thumbnail(src),local=paperEdges(t);
  // Prefer complete AI boundary; use local detector only with four verified edges.
@@ -86,8 +103,9 @@ function prepareGeometry(src,proposal){
  // Independently corroborated edges take priority. Conflicting detections are
  // not permission to trim away a different portion of an accounting document.
  const conflict=ai&&localValid&&!agrees;
- const c=conflict?null:agrees?(tighterSupported(t,local,ai)?ai:local):ai||(localValid?local:null);
- return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===local?"local_edges":"ai_edges"):"full_frame"};
+ const envelope=conflict?safeEnvelope(local,ai):null;
+ const c=conflict?envelope:agrees?(tighterSupported(t,local,ai)?ai:local):ai||(localValid?local:null);
+ return {corners:c,page_complete:!!c,rotation:proposal.rotation,angle:c?0:lineAngle(t),source:c?(c===envelope?"safe_envelope":c===local?"local_edges":"ai_edges"):"full_frame",geometry_reason:conflict?(envelope?"NEARBY_BOUNDARIES_ENCLOSED":"BOUNDARY_CONFLICT"):c?"BOUNDARY_ACCEPTED":"NO_SAFE_BOUNDARY"};
 }
 function lightSharpen(out){
  const {width:w,height:h,data}=out,prev=new Uint8Array(data);
@@ -184,5 +202,5 @@ export function correctPixels(src,proposal,maxSide=1440){
  const residual=lineAngle(thumbnail(out));
  const quality=out.cropped&&Math.abs(residual)<2?"cropped":"boundary_uncertain";
  out=lightSharpen(out);
- return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,residual_degrees:residual,deskew_degrees:0};
+ return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,geometry_reason:!out.cropped&&g.corners?"WARP_SIZE_GUARD":g.geometry_reason,residual_degrees:residual,deskew_degrees:0};
 }
