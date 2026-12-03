@@ -1010,6 +1010,14 @@ async function invoicePhotoPrivate(m:any):Promise<boolean>{
       p_reviewer:user,p_message_id:Number(m.message_id),p_file_id:val(photo.file_id),p_file_unique_id:val(photo.file_unique_id)||null
    });
    if(err)throw err;
+   if(data?.duplicate_reason==="same_telegram_picture"){
+     await reply(m,"♻️ <b>Duplicate picture skipped.</b>\nReason: This exact Telegram picture already exists in the current collection.\nOriginal message: "+escape(val(data.retained_message_id))+"\nThe original copy is kept; this picture will not be delivered twice.");
+     return true;
+   }
+   if(data?.batch_full){
+     await reply(m,"📸 <b>Collection full (150 pictures).</b>\nThis picture was not added. Send /done to finish the current collection, then forward this picture in a new batch.");
+     return true;
+   }
    if(data?.first&&!data?.duplicate)await reply(m,"📥 <b>Invoice pictures received privately.</b>\nForward the rest of your chosen invoice pictures here.\nTap <code>/done</code> when finished, or wait for the automatic review task.\nNo photos have been sent to any group.");
    return true;
  }

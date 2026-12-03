@@ -48,3 +48,11 @@ Private route `ANG SOKKHEY` is enabled and has two active mapped outputs: one gr
 From the authorized private Telegram account: forward ONE non-sensitive paper-invoice photo, then send `/done`. Tap `Open Invoice Review`, fill date and number, save, review summary, approve. Verify one original photo appears in group and private, and temporary data is deleted. If no private answer, check Supabase logs for `bb-bank-assistant`; if no picture, check `bb-invoice-photo-review` logs. If a real send is reported uncertain, do not click retry without checking Telegram history first.
 
 After this test passes, send a 14-photo collection to check sorted 10+4 albums. Then implement and test image correction using deterministic non-AI geometry transforms without modifying original handwriting, signatures or QR codes.
+
+
+## 03 Dec 2026 — 150-picture collection and exact duplicate filter
+
+- Limit each collecting session to 150 unique photos, enforced under existing route lock.
+- Same Telegram file ID or nonempty file_unique_id within current collection is skipped, with private reply attached to incoming photo explaining that earlier copy was retained. A repeated webhook message ID stays idempotent.
+- Additional unique pictures are explicitly rejected with instructions to complete the collection and forward again in a new batch.
+- Existing private route, manual verification, date/number sort, group/private outputs and ten-photo albums are unchanged. Automatic AI processing, cross-batch duplicate history and near-duplicate recognition are NOT enabled by this change. Do not store credentials in this repository.
