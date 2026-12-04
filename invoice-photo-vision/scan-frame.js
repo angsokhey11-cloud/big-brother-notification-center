@@ -4,7 +4,7 @@ export function frameScan(page){
  if(!page.cropped||page.quality!=="cropped")return {...page,scan_mode:"enhanced_original"};
  // A grid-rectified sheet already is the frame. Export that exact raster.
  // No additional white canvas or second geometric transformation.
- if(page.geometry_source==="grid_paper_edges")return {...page,scan_mode:"framed_original",scan_margin:0,paper_extent:true};
+ if(["grid_paper_edges","curved_paper_mesh"].includes(page.geometry_source))return {...page,scan_mode:"framed_original",scan_margin:0,paper_extent:true};
  const {width:w,height:h,data:src}=page;
  if(!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||w<32||h<32||w*h>8_000_000||src.length!==w*h*4)throw Error("SCAN_DIMENSIONS");
  // Tight, uniform scanner margin; never add diagonal canvas wedges.

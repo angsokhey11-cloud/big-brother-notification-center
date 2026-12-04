@@ -165,6 +165,75 @@ function warpPixels(src,proposal,maxSide=1440){
  return {width:dw,height:dh,data,cropped:crop,missing_fraction:missing/(dw*dh)};
 }
 
+function curvedPaper(src,maxSide=1100){
+ const {width:w,height:h,data}=src,s=Math.min(1,420/Math.max(w,h)),tw=Math.round(w*s),th=Math.round(h*s),n=tw*th;
+ if(tw<40||th<40)return null;
+ const chroma=new Float32Array(n),median=a=>a.sort((a,b)=>a-b)[Math.floor(a.length/2)];
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const i=(Math.round(y*(h-1)/(th-1))*w+Math.round(x*(w-1)/(tw-1)))*4;chroma[y*tw+x]=(data[i]-data[i+1])/Math.max(40,data[i]+data[i+1]);}
+ // Only activate on independently observed warm floor/background. Never use this heuristic on unknown backgrounds.
+ const corners=[[0,0],[tw-5,0],[tw-5,th-5],[0,th-5]].map(([x,y])=>{const a=[];for(let j=y;j<y+5;j++)for(let i=x;i<x+5;i++)a.push(chroma[j*tw+i]);return median(a);});
+ const bg=Math.min(...corners),inside=[];
+ for(let y=Math.floor(th*.24);y<th*.76;y+=3)for(let x=Math.floor(tw*.24);x<tw*.76;x+=3)inside.push(chroma[y*tw+x]);
+ const paper=median(inside);if(bg<.065||bg-paper<.035)return null;
+ const cut=paper+(bg-paper)*.58,ext=new Uint8Array(n),q=new Int32Array(n);let tail=0,head=0;
+ const push=i=>{if(!ext[i]&&chroma[i]>=cut){ext[i]=1;q[tail++]=i;}};
+ for(let x=0;x<tw;x++){push(x);push((th-1)*tw+x);}for(let y=0;y<th;y++){push(y*tw);push(y*tw+tw-1);}
+ while(head<tail){const i=q[head++],x=i%tw,y=Math.floor(i/tw);if(x>0)push(i-1);if(x<tw-1)push(i+1);if(y>0)push(i-tw);if(y<th-1)push(i+tw);}
+ // The exterior is border-connected; dark ink or red stamps inside the page are not removed.
+ const left=new Int32Array(th).fill(tw),right=new Int32Array(th).fill(-1),top=new Int32Array(tw).fill(th),bottom=new Int32Array(tw).fill(-1);
+ let xmin=tw,xmax=-1,ymin=th,ymax=-1,area=0;
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++)if(!ext[y*tw+x]){
+  left[y]=Math.min(left[y],x);right[y]=Math.max(right[y],x);top[x]=Math.min(top[x],y);bottom[x]=Math.max(bottom[x],y);
+  xmin=Math.min(xmin,x);xmax=Math.max(xmax,x);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y);area++;
+ }
+ const bw=xmax-xmin+1,bh=ymax-ymin+1;
+ if(xmin<2||ymin<2||xmax>tw-3||ymax>th-3||bw<tw*.48||bh<th*.48||area<.36*n||area/(bw*bh)<.82)return null;
+ // Detect four real silhouette corners in normalized coordinates, not printed table corners.
+ const pts=[];for(let y=ymin;y<=ymax;y++){if(right[y]<left[y])return null;pts.push([left[y],y],[right[y],y]);}
+ const score=(p,k)=> (k===0||k===3?1:-1)*p[0]/bw+(k===0||k===1?1:-1)*p[1]/bh;
+ const c=[0,1,2,3].map(k=>pts.reduce((a,b)=>score(b,k)<score(a,k)?b:a));
+ const [a,b,d,e]=c; // clockwise TL TR BR BL
+ if(b[0]-a[0]<bw*.65||d[0]-e[0]<bw*.65||e[1]-a[1]<bh*.65||d[1]-b[1]<bh*.65)return null;
+ // All four edges are sampled from the observed silhouette. A small outward guard
+ // preserves faint edge ink; irregular or interrupted contours fail closed.
+ const N=32,pad=2;
+ const side=(p,r,axis,arr,sign)=>{
+  const out=[];for(let i=0;i<=N;i++){
+   const t=i/N,k=Math.round(p[axis]+(r[axis]-p[axis])*t),linear=p[1-axis]+(r[1-axis]-p[1-axis])*t,raw=arr[k];
+   if(!Number.isFinite(raw)||Math.abs(raw-linear)>(axis===0?bh:bw)*.16)return null;
+   const xy=axis===0?[k,raw+sign*pad]:[raw+sign*pad,k];out.push(xy);
+  }
+  for(let i=1;i<out.length;i++)if(Math.hypot(out[i][0]-out[i-1][0],out[i][1]-out[i-1][1])>Math.max(bw,bh)*.10)return null;
+  return out;
+ };
+ const T=side(a,b,0,top,-1),B=side(e,d,0,bottom,1),L=side(a,e,1,left,-1),R=side(b,d,1,right,1);
+ if(!T||!B||!L||!R)return null;
+ // Agreeing corner endpoints with outward guard in both axes.
+ const A=[a[0]-pad,a[1]-pad],C=[b[0]+pad,b[1]-pad],D=[d[0]+pad,d[1]+pad],E=[e[0]-pad,e[1]+pad];
+ function join(arr,p,r){const first=arr[0],last=arr[N];return arr.map((v,i)=>v.map((z,j)=>z+(1-i/N)*(p[j]-first[j])+i/N*(r[j]-last[j])));}
+ const t=join(T,A,C),bb=join(B,E,D),l=join(L,A,E),r=join(R,C,D);
+ const at=(arr,u)=>{const k=Math.min(N-1,Math.floor(u*N)),f=u*N-k;return arr[k].map((z,j)=>z*(1-f)+arr[k+1][j]*f);};
+ const map=(u,v)=>{const p=at(t,u),q=at(bb,u),m=at(l,v),n=at(r,v);return p.map((z,j)=>z*(1-v)+q[j]*v+m[j]*(1-u)+n[j]*u-(A[j]*(1-u)*(1-v)+C[j]*u*(1-v)+D[j]*u*v+E[j]*(1-u)*v));};
+ // Validate mesh orientation and bounds before rendering any output.
+ const mesh=Array.from({length:N+1},(_,y)=>Array.from({length:N+1},(_,x)=>map(x/N,y/N)));
+ for(let y=0;y<=N;y++)for(let x=0;x<=N;x++){const p=mesh[y][x];if(p[0]<0||p[0]>tw-1||p[1]<0||p[1]>th-1)return null;if(x<N&&y<N){const q=mesh[y][x+1],r=mesh[y+1][x];if((q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0])<bw*bh/(N*N)*.18)return null;}}
+ // Audit every silhouette pixel against the mesh perimeter, not just sampled knots.
+ const perimeter=[...t,...r.slice(1),...bb.slice(0,-1).reverse(),...l.slice(1,-1).reverse()];
+ function enclosed(x,y){let hit=false;for(let i=0,j=perimeter.length-1;i<perimeter.length;j=i++){const a=perimeter[i],b=perimeter[j];if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])hit=!hit;}return hit;}
+ for(let y=ymin;y<=ymax;y++)if(!enclosed(left[y],y)||!enclosed(right[y],y))return null;
+ for(let x=xmin;x<=xmax;x++)if(bottom[x]>=top[x]&&(!enclosed(x,top[x])||!enclosed(x,bottom[x])))return null;
+ const pw=bw*(w-1)/(tw-1),ph=bh*(h-1)/(th-1),scale=Math.min(1,maxSide/Math.max(pw,ph)),width=Math.round(pw*scale),height=Math.round(ph*scale),out=new Uint8Array(width*height*4);
+ for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+  const u=x/(width-1)*N,v=y/(height-1)*N,ix=Math.min(N-1,Math.floor(u)),iy=Math.min(N-1,Math.floor(v)),fx=u-ix,fy=v-iy;
+  const p=mesh[iy][ix],q=mesh[iy][ix+1],r=mesh[iy+1][ix],s=mesh[iy+1][ix+1];
+  const coord=j=>(p[j]*(1-fx)+q[j]*fx)*(1-fy)+(r[j]*(1-fx)+s[j]*fx)*fy;
+  const sx=coord(0)*(w-1)/(tw-1),sy=coord(1)*(h-1)/(th-1),a=Math.floor(sx),b=Math.floor(sy),c=Math.min(w-1,a+1),d=Math.min(h-1,b+1),dx=sx-a,dy=sy-b,i=(y*width+x)*4;
+  for(let k=0;k<3;k++)out[i+k]=Math.round((data[(b*w+a)*4+k]*(1-dx)+data[(b*w+c)*4+k]*dx)*(1-dy)+(data[(d*w+a)*4+k]*(1-dx)+data[(d*w+c)*4+k]*dx)*dy);
+  out[i+3]=255;
+ }
+ return {width,height,data:out,cropped:true,geometry_source:"curved_paper_mesh",quality:"cropped",missing_fraction:0,deskew_degrees:0,paper_extent:true};
+}
+
 export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
  // Use multiple printed grid lines for projective axes; four separately observed
@@ -185,6 +254,7 @@ export function correctPixels(src,proposal,maxSide=1440){
  // matching printed grid bands. This is a partial dewarp, not a full scan.
  const upright=proposal.rotation===0||proposal.rotation==null;
  const bands=upright?foldReference(src):null;
+ if(upright&&(bands||gridPage(src))){const mesh=curvedPaper(src,maxSide);if(mesh)return {...mesh,residual_degrees:lineAngle(thumbnail(mesh)),fold_bands:bands?.length||0};}
  let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
  if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
  const residual=lineAngle(thumbnail(out));
