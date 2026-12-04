@@ -1,3 +1,4 @@
+import {foldReference,foldRaster} from "./fold-page.js";
 import {gridPage} from "./grid-page.js";
 
 // Small, bounded thumbnail analysis. No invented document corners or text.
@@ -179,12 +180,13 @@ export function correctPixels(src,proposal,maxSide=1440){
    }
   }
  }
- const g=prepareGeometry(src,proposal);
- let out=warpPixels(src,g,maxSide);
- // Never rotate onto a synthetic white canvas. Use an actual page quadrilateral
- // for small-angle perspective correction. If the grid remains tilted, flag it.
+ // Grid failed: never allow unverified AI corner proposals to crop a page.
+ // Enhance the complete source, then optionally correct width variation by
+ // matching printed grid bands. This is a partial dewarp, not a full scan.
+ const upright=proposal.rotation===0||proposal.rotation==null;
+ const bands=upright?foldReference(src):null;
+ let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
+ if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
  const residual=lineAngle(thumbnail(out));
- const quality=out.cropped&&Math.abs(residual)<2?"cropped":"boundary_uncertain";
- out=lightSharpen(out);
- return {...out,geometry_source:out.cropped?g.source:"full_frame",quality,residual_degrees:residual,deskew_degrees:0};
+ return {...lightSharpen(out),geometry_source:"full_frame",quality:"boundary_uncertain",residual_degrees:residual,deskew_degrees:0};
 }
