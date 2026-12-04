@@ -29,13 +29,28 @@ async function visionCall(body:any){
  return {http:r.status,...data};
 }
 
-// Only flag outliers when a strong date cluster exists. Older real invoices are valid.
-function dateOutliers(rows){
- const dated=rows.filter(r=>["confirmed","ai_proposed"].includes(r.review_state)&&/^\d{4}-\d{2}-\d{2}$/.test(r.invoice_date||"")).map(r=>({...r,day:Date.parse(r.invoice_date+"T00:00:00Z")/86400000})).filter(r=>Number.isFinite(r.day));
- if(dated.length<5)return [];
- const days=dated.map(r=>r.day).sort((a,b)=>a-b),median=days[Math.floor(days.length/2)];
- if(days.filter(d=>Math.abs(d-median)<=14).length/days.length<.75)return [];
- return dated.filter(r=>r.review_state==="ai_proposed"&&!r.vision_result?.date_check&&Math.abs(r.day-median)>45);
+// Date context identifies exceptions, never supplies a replacement date.
+function dateConflicts(rows){
+ const day=s=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(s||""))return NaN;const d=Date.parse(s+"T00:00:00Z");return Number.isFinite(d)&&new Date(d).toISOString().slice(0,10)===s?d/86400000:NaN;};
+ const dated=rows.filter(r=>["confirmed","ai_proposed"].includes(r.review_state)&&/^\d{1,16}$/.test(r.invoice_no||"")).map(r=>({...r,day:day(r.invoice_date),serial:BigInt(r.invoice_no)})).filter(r=>Number.isFinite(r.day));
+ const days=dated.map(r=>r.day).sort((a,b)=>a-b),median=days[Math.floor(days.length/2)],cluster=days.length>=5&&days.filter(d=>Math.abs(d-median)<=14).length/days.length>=.75;
+ const results=[];
+ for(const r of dated){
+  if(r.review_state!=="ai_proposed")continue;
+  const nearby=dated.filter(p=>p.queue_id!==r.queue_id&&p.serial!==r.serial&&p.serial>=r.serial-6n&&p.serial<=r.serial+6n&&p.vision_result?.error!=="DATE_OUTLIER_REVIEW").sort((a,b)=>{const da=a.serial>r.serial?a.serial-r.serial:r.serial-a.serial,db=b.serial>r.serial?b.serial-r.serial:r.serial-b.serial;return da<db?-1:da>db?1:0;});
+  // Unique serials only, and separate print-number lengths. Duplicate photos are not independent evidence.
+  const seen=new Set(),peers=nearby.filter(p=>{const k=p.serial.toString();if(seen.has(k)||p.invoice_no.length!==r.invoice_no.length)return false;seen.add(k);return true;});
+  const [y,m,d]=r.invoice_date.split("-").map(Number),candidates=[];
+  const add=(yy,mm,dd)=>{const s=[String(yy).padStart(4,"0"),String(mm).padStart(2,"0"),String(dd).padStart(2,"0")].join("-"),v=day(s);if(Number.isFinite(v)&&v!==r.day)candidates.push(v);};
+  add(y,m,d+10);add(y,m,d-10);if(m===1)add(y,11,d);if(m===11)add(y,1,d);add(y+1,m,d);add(y-1,m,d);
+  const support=v=>peers.filter(p=>Math.abs(p.day-v)<=2);
+  const original=support(r.day);
+  const likely=candidates.map(v=>({v,peers:support(v)})).sort((a,b)=>b.peers.length-a.peers.length)[0];
+  const local=likely&&likely.peers.length>=2&&likely.peers.length>original.length+1;
+  const far=cluster&&Math.abs(r.day-median)>45;
+  if(local||far)results.push({...r,date_conflict_reason:local?"NEARBY_SERIAL_DATE_CONFLICT":"BATCH_DATE_OUTLIER"});
+ }
+ return results;
 }
 
 async function processVision(client:any){
@@ -111,7 +126,8 @@ async function processVision(client:any){
   return;
  }
  // A second independent reading for suspicious months, preserving the first proposal and crop.
- const outliers=dateOutliers(rows).slice(0,2);
+ const conflicts=dateConflicts(rows);
+ const outliers=conflicts.filter(r=>!r.vision_result?.date_check).slice(0,2);
  if(outliers.length){
   for(const r of outliers){
    try{const result=await visionCall({action:"verify_date",queue_id:r.queue_id});
@@ -125,6 +141,12 @@ async function processVision(client:any){
    }catch(_){/* persistent claim recovered by the next run */}
   }
   return;
+ }
+ // Two agreeing readings are not enough if strong independent batch context still conflicts.
+ for(const r of conflicts){
+  if(r.vision_result?.date_check!=="agreed")continue;
+  const {error:e}=await client.from("bb_invoice_photo_queue").update({status:"failed",review_state:"pending_review",vision_result:{...r.vision_result,error:"DATE_OUTLIER_REVIEW",date_conflict_reason:r.date_conflict_reason}}).eq("queue_id",r.queue_id).eq("review_batch_id",b.batch_id).eq("review_state","ai_proposed").eq("status","pending").eq("vision_result->>date_check","agreed");
+  if(e)throw e;
  }
  // Distinct photos with the same date and number require attention; never silently drop a financial document.
  const byKey=new Map<string,any[]>();
@@ -201,7 +223,7 @@ Deno.serve(async(req:Request)=>{
      const cropDetails=boundaryWarnings.slice(0,8).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+(["clipped_paper_mask","clipped_paper_mesh"].includes(x.vision_result?.geometry_source)?"partial scan; captured margins only, inspect original":reasons[x.vision_result?.geometry_reason]||"uncertain paper boundary")).join("\n");
      const qualityNote=boundaryWarnings.length?"\n"+uncropped.length+" photos enhanced without cropping; "+(boundaryWarnings.length-uncropped.length-partialScans)+" other crops with possible residual tilt; "+partialScans+" partial scans (paper may extend outside photo). No content was intentionally removed when a safe crop could not be established.\n"+(cropDetails?cropDetails+"\n":""):"";
      const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
-     const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Unusual handwritten date; independent AI check needs confirmation":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
+     const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Handwritten date conflicts with batch/serial context or independent reading; verify original":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
      const details=exceptions.slice(0,12).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+description(x)).join("\n");
      const notice=usedAI?"📸 BIG BROTHER — Gemini Invoice Pilot\n\n"+count+" pictures processed. "+ready+" data ready; "+(count-ready)+" data exceptions.\n"+(boundaryWarnings.length+originalFallback)+" scan-quality warnings (separate from data readiness).\n"+framed+" framed original scans ("+gridScans+" grid-rectified, "+meshScans+" curved-edge mesh); "+(cropped-framed)+" other perspective crops; "+partialScans+" partial captured-paper scans; "+deskewed+" deskewed; "+fullFrame+" full-frame enhancements ("+foldScans+" partial fold corrections); "+originalFallback+" original-photo fallbacks. Original pictures remain available.\n"+(clippedScans?clippedScans+" scans reach beyond the captured photo edge; missing margins are blank, never reconstructed.\n":"")+qualityNote+(details?"\n"+details+"\n":"")+"Open the summary, review exceptions only, then approve the batch once. Nothing has been posted to the group yet.":"📸 BIG BROTHER — Invoice Photo Review\n\n"+count+" forwarded pictures are ready. Open the review screen, confirm each invoice number and date, then approve sending.\n\nNothing has been posted to the group yet.";
      const quick=usedAI&&count>0&&ready===count;
