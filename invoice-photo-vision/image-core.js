@@ -344,3 +344,27 @@ export function enhanceDocumentScan(img){
  }}
  return {...img,data,color_enhancement:'adaptive_paper_v13'};
 }
+
+// V14: edge-aware illumination normalization after geometry; no inpainting or resampling.
+export function flattenDocumentLighting(img){
+ const {width:w,height:h,data:src}=img,clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),lum=(r,g,b)=>.299*r+.587*g+.114*b;
+ const step=Math.max(2,Math.ceil(Math.max(w,h)/620)),sw=Math.ceil(w/step),sh=Math.ceil(h/step),n=sw*sh,gray=new Float32Array(n);
+ let eligible=0;
+ for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){let a=[];for(let j=y*step;j<Math.min(h,(y+1)*step);j++)for(let i=x*step;i<Math.min(w,(x+1)*step);i++){const k=(j*w+i)*4,r=src[k],g=src[k+1],b=src[k+2];a.push(lum(r,g,b));if(Math.max(r,g,b)-Math.min(r,g,b)<55&&r-g<24&&lum(r,g,b)>45)eligible++;}a.sort((a,b)=>a-b);gray[y*sw+x]=a[Math.floor((a.length-1)*.5)];}
+ if(eligible<w*h*.4)return {...img,color_enhancement:'skipped_low_paper_evidence'};
+ // Closing estimates illumination by bridging narrow ink strokes, not broad shadows.
+ const radius=Math.max(3,Math.round(Math.min(sw,sh)*.012));
+ function filter(a,vertical,max){const b=new Float32Array(n);for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){let v=max?0:255;for(let k=-radius;k<=radius;k++){const i=vertical?clamp(y+k,0,sh-1)*sw+x:y*sw+clamp(x+k,0,sw-1);v=max?Math.max(v,a[i]):Math.min(v,a[i]);}b[y*sw+x]=v;}return b;}
+ const closed=filter(filter(filter(filter(gray,false,true),true,true),false,false),true,false),bg=new Float32Array(n);
+ // Light edge-aware smoothing, avoiding blending lit paper into the shadow boundary.
+ for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){let sum=0,weight=0;const c=closed[y*sw+x];for(let j=Math.max(0,y-2);j<=Math.min(sh-1,y+2);j++)for(let i=Math.max(0,x-2);i<=Math.min(sw-1,x+2);i++){const v=closed[j*sw+i],q=1/(1+(v-c)**2/100+(i-x)**2+(j-y)**2);sum+=v*q;weight+=q;}bg[y*sw+x]=sum/weight;}
+ const data=new Uint8Array(src),at=(x,y)=>{const i=Math.floor(x),j=Math.floor(y),u=x-i,v=y-j,k=j*sw+i,kx=Math.min(sw-1,i+1),ky=Math.min(sh-1,j+1);return (bg[k]*(1-u)+bg[j*sw+kx]*u)*(1-v)+(bg[ky*sw+i]*(1-u)+bg[ky*sw+kx]*u)*v;};
+ // Global paper chroma estimate, without treating colored ink as paper.
+ const rs=[],bs=[];for(let y=0;y<h;y+=7)for(let x=0;x<w;x+=7){const k=(y*w+x)*4,r=src[k],g=src[k+1],b=src[k+2],v=lum(r,g,b),p=at(clamp((x+.5)/step-.5,0,sw-1),clamp((y+.5)/step-.5,0,sh-1));if(v>70&&v/p>.91&&Math.max(r,g,b)-Math.min(r,g,b)<40&&r-g<20){rs.push((r-g)/Math.max(v,1));bs.push((b-g)/Math.max(v,1));}}
+ const med=a=>a.length?(a.sort((a,b)=>a-b),a[Math.floor(a.length/2)]):0,rc=med(rs),bc=med(bs);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=(y*w+x)*4,r=src[i],g=src[i+1],b=src[i+2],v=lum(r,g,b),paper=at(clamp((x+.5)/step-.5,0,sw-1),clamp((y+.5)/step-.5,0,sh-1));
+ const gain=clamp(234/Math.max(50,paper),.94,2.65),raw=v*gain,light=raw<=234?raw:234+17*(1-Math.exp(-(raw-234)/17));
+ const chroma=clamp(gain,.94,1.65),dr=(r-g-rc*v*.8)*chroma,db=(b-g-bc*v*.8)*chroma,green=light-.299*dr-.114*db;
+ data[i]=Math.round(clamp(green+dr,0,255));data[i+1]=Math.round(clamp(green,0,255));data[i+2]=Math.round(clamp(green+db,0,255));}
+ return {...img,data,color_enhancement:'edge_aware_lighting_v14'};
+}
