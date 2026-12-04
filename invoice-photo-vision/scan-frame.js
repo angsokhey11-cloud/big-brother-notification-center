@@ -1,7 +1,7 @@
 // Scanner presentation: place the complete rectified raster on a clean canvas.
 // No content segmentation, interpolation, redrawing, or additional cropping.
 export function frameScan(page){
- if(["clipped_paper_mask","clipped_paper_mesh"].includes(page.geometry_source))return {...page,scan_mode:"partial_original",scan_margin:0,paper_extent:false};
+ if(["clipped_paper_mask","clipped_paper_mesh","observed_paper_box"].includes(page.geometry_source))return {...page,scan_mode:"partial_original",scan_margin:0,paper_extent:false};
  if(!page.cropped||page.quality!=="cropped")return {...page,scan_mode:"enhanced_original"};
  // A grid-rectified sheet already is the frame. Export that exact raster.
  // No additional white canvas or second geometric transformation.

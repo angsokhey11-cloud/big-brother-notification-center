@@ -293,6 +293,39 @@ function clipRaster(out,mask,bands,maxSide){
  return {width,height,data,cropped:true,geometry_source:"clipped_paper_mesh",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
 }
 
+// V15: independent observed-paper extent, after existing verified scan modes.
+function observedPaperBox(src,proposal,maxSide=1100){
+ const {width:w,height:h,data}=src,s=Math.min(1,460/Math.max(w,h)),tw=Math.round(w*s),th=Math.round(h*s),n=tw*th;if(tw<60||th<60)return null;
+ const chroma=new Float32Array(n),luma=new Float32Array(n),inside=[];
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const i=(Math.round(y*(h-1)/(th-1))*w+Math.round(x*(w-1)/(tw-1)))*4,r=data[i],g=data[i+1],b=data[i+2],j=y*tw+x;chroma[j]=(r-g)/Math.max(40,r+g);luma[j]=.299*r+.587*g+.114*b;if(x>tw*.22&&x<tw*.78&&y>th*.28&&y<th*.64)inside.push(chroma[j]);}
+ inside.sort((a,b)=>a-b);const paper=inside[Math.floor(inside.length*.5)],cut=Math.max(.042,paper+.032);if(paper>.025)return null;
+ const mask=new Uint8Array(n),solid=new Uint8Array(n),sum=new Int32Array((tw+1)*(th+1)),stride=tw+1;
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const j=y*tw+x;mask[j]=chroma[j]<cut&&luma[j]>=45?1:0;const k=(y+1)*stride+x+1;sum[k]=mask[j]+sum[k-1]+sum[k-stride]-sum[k-stride-1];}
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const l=Math.max(0,x-2),r=Math.min(tw,x+3),t=Math.max(0,y-2),b=Math.min(th,y+3);solid[y*tw+x]=(sum[b*stride+r]-sum[t*stride+r]-sum[b*stride+l]+sum[t*stride+l])>=(r-l)*(b-t)*.64?1:0;}
+ let seed=-1,dist=Infinity;for(let y=Math.floor(th*.32);y<th*.68;y++)for(let x=Math.floor(tw*.32);x<tw*.68;x++){const d=(x-tw/2)**2+(y-th/2)**2;if(solid[y*tw+x]&&d<dist){seed=y*tw+x;dist=d;}}if(seed<0)return null;
+ const q=new Int32Array(n),seen=new Uint8Array(n);let head=0,tail=0;const push=i=>{if(solid[i]&&!seen[i]){seen[i]=1;q[tail++]=i;}};push(seed);
+ let xmin=tw,xmax=-1,ymin=th,ymax=-1;const row=new Int32Array(th),col=new Int32Array(tw);
+ while(head<tail){const i=q[head++],x=i%tw,y=Math.floor(i/tw);xmin=Math.min(xmin,x);xmax=Math.max(xmax,x);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y);row[y]++;col[x]++;if(x>0)push(i-1);if(x<tw-1)push(i+1);if(y>0)push(i-tw);if(y<th-1)push(i+tw);}
+ const bw=xmax-xmin+1,bh=ymax-ymin+1;if(bw<tw*.48||bh<th*.45||tail<.30*n||tail/(bw*bh)<.67)return null;
+ const guard=Math.max(3,Math.round(Math.min(tw,th)*.013));
+ const bounds=[Math.max(0,xmin-guard),Math.max(0,ymin-guard),Math.min(tw-1,xmax+guard),Math.min(th-1,ymax+guard)];
+ if(proposal.page_complete&&Array.isArray(proposal.corners)&&proposal.corners.length===4&&proposal.corners.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)&&p.x>=0&&p.x<=1000&&p.y>=0&&p.y<=1000)){
+  bounds[0]=Math.min(bounds[0],Math.max(0,Math.floor(Math.min(...proposal.corners.map(p=>p.x))*(tw-1)/1000)-guard));bounds[1]=Math.min(bounds[1],Math.max(0,Math.floor(Math.min(...proposal.corners.map(p=>p.y))*(th-1)/1000)-guard));bounds[2]=Math.max(bounds[2],Math.min(tw-1,Math.ceil(Math.max(...proposal.corners.map(p=>p.x))*(tw-1)/1000)+guard));bounds[3]=Math.max(bounds[3],Math.min(th-1,Math.ceil(Math.max(...proposal.corners.map(p=>p.y))*(th-1)/1000)+guard));
+ }
+ function safe(side){const horizontal=side===1||side===3,start=horizontal?xmin:ymin,end=horizontal?xmax:ymax,len=horizontal?th:tw,d=side===0?bounds[0]:side===1?bounds[1]:side===2?tw-1-bounds[2]:th-1-bounds[3];if(d<guard)return false;let total=0,warm=0,near=0,nearWarm=0;for(let i=start;i<=end;i++)for(let j=0;j<d;j++){const k=horizontal?(side===1?j:len-1-j)*tw+i:i*tw+(side===0?j:len-1-j);const good=chroma[k]>=cut;total++;warm+=good;if(j>=Math.max(0,d-Math.max(6,Math.round(d*.35)))){near++;nearWarm+=good;}}return warm/total>=.78&&nearWarm/near>=.83;}
+ if(!safe(0))bounds[0]=0;if(!safe(1))bounds[1]=0;if(!safe(2))bounds[2]=tw-1;if(!safe(3))bounds[3]=th-1;
+ const [l,t,r,b]=bounds,removed=1-(r-l+1)*(b-t+1)/n;if(removed<.025||removed>.53)return null;
+ const x0=Math.floor(l*(w-1)/(tw-1)),y0=Math.floor(t*(h-1)/(th-1)),x1=Math.ceil(r*(w-1)/(tw-1)),y1=Math.ceil(b*(h-1)/(th-1));
+ return {x0,y0,x1,y1,removed,bounds,component:[xmin,ymin,xmax,ymax]};
+}
+function rasterPaperBox(src,box,maxSide){
+ const {x0,y0,x1,y1}=box,sw=x1-x0+1,sh=y1-y0+1,s=Math.min(1,maxSide/Math.max(sw,sh)),width=Math.round(sw*s),height=Math.round(sh*s);
+ if(width<32||height<32)return null;
+ const data=new Uint8Array(width*height*4);
+ for(let y=0;y<height;y++){const yy=y0+y*(sh-1)/(height-1),iy=Math.floor(yy),jy=Math.min(y1,iy+1),fy=yy-iy;for(let x=0;x<width;x++){const xx=x0+x*(sw-1)/(width-1),ix=Math.floor(xx),jx=Math.min(x1,ix+1),fx=xx-ix,k=(y*width+x)*4;for(let c=0;c<4;c++)data[k+c]=Math.round((src.data[(iy*src.width+ix)*4+c]*(1-fx)+src.data[(iy*src.width+jx)*4+c]*fx)*(1-fy)+(src.data[(jy*src.width+ix)*4+c]*(1-fx)+src.data[(jy*src.width+jx)*4+c]*fx)*fy);}}
+ return {width,height,data,cropped:true,geometry_source:"observed_paper_box",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
+}
+
 export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
  // Use multiple printed grid lines for projective axes; four separately observed
@@ -316,6 +349,7 @@ export function correctPixels(src,proposal,maxSide=1440){
  if(upright&&(bands||gridPage(src))){const mesh=curvedPaper(src,maxSide);if(mesh)return {...mesh,residual_degrees:lineAngle(thumbnail(mesh)),fold_bands:bands?.length||0};}
  let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
  if(bands){const partial=clippedPaper(src,maxSide);if(partial){const scan=clipRaster(src,partial,bands,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
+ if(upright){const box=observedPaperBox(src,proposal,maxSide);if(box){const scan=rasterPaperBox(src,box,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
  if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
  const residual=lineAngle(thumbnail(out));
  return {...lightSharpen(out),geometry_source:"full_frame",quality:"boundary_uncertain",residual_degrees:residual,deskew_degrees:0};
