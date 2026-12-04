@@ -320,3 +320,27 @@ export function correctPixels(src,proposal,maxSide=1440){
  const residual=lineAngle(thumbnail(out));
  return {...lightSharpen(out),geometry_source:"full_frame",quality:"boundary_uncertain",residual_degrees:residual,deskew_degrees:0};
 }
+
+// V13 post-geometry color-only correction. No resampling or generated content.
+export function enhanceDocumentScan(img){
+ const {width:w,height:h,data:src}=img, data=new Uint8Array(src), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),lum=(r,g,b)=>.299*r+.587*g+.114*b;
+ const nx=Math.min(42,Math.max(4,Math.round(w/23))),ny=Math.min(54,Math.max(4,Math.round(h/23))),n=nx*ny,tiles=new Float32Array(n),cr=new Float32Array(n),cb=new Float32Array(n),valid=new Uint8Array(n);
+ let count=0;
+ for(let y=0;y<ny;y++)for(let x=0;x<nx;x++){
+  const a=[];for(let j=0;j<9;j++)for(let i=0;i<9;i++){
+   const p=(Math.min(h-1,Math.floor((y+(j+.5)/9)*h/ny))*w+Math.min(w-1,Math.floor((x+(i+.5)/9)*w/nx)))*4,r=src[p],g=src[p+1],b=src[p+2],v=lum(r,g,b);
+   if(v>=45&&Math.max(r,g,b)-Math.min(r,g,b)<=55&&r-g<24)a.push([v,r-g,b-g]);
+  }
+  if(a.length<20)continue;a.sort((a,b)=>a[0]-b[0]);const q=a[Math.floor((a.length-1)*.72)],k=y*nx+x;tiles[k]=q[0];cr[k]=q[1];cb[k]=q[2];valid[k]=1;count++;
+ }
+ if(count<n*.40)return {...img,color_enhancement:'skipped_low_paper_evidence'};
+ for(let y=0;y<ny;y++)for(let x=0;x<nx;x++){const k=y*nx+x;if(valid[k])continue;let s=0,r=0,b=0,m=0;for(let d=1;d<=5&&!m;d++)for(let j=Math.max(0,y-d);j<=Math.min(ny-1,y+d);j++)for(let i=Math.max(0,x-d);i<=Math.min(nx-1,x+d);i++){const k=j*nx+i;if(valid[k]){s+=tiles[k];r+=cr[k];b+=cb[k];m++;}}tiles[k]=m?s/m:230;cr[k]=m?r/m:0;cb[k]=m?b/m:0;}
+ const at=(a,x,y)=>{const i=Math.floor(x),j=Math.floor(y),u=x-i,v=y-j,k=j*nx+i,kx=Math.min(nx-1,i+1),ky=Math.min(ny-1,j+1);return (a[k]*(1-u)+a[j*nx+kx]*u)*(1-v)+(a[ky*nx+i]*(1-u)+a[ky*nx+kx]*u)*v;};
+ for(let y=0;y<h;y++){const ty=clamp((y+.5)*ny/h-.5,0,ny-1);for(let x=0;x<w;x++){
+  const tx=clamp((x+.5)*nx/w-.5,0,nx-1),i=(y*w+x)*4,r=src[i],g=src[i+1],b=src[i+2],v=lum(r,g,b),bg=at(tiles,tx,ty),gain=clamp(230/Math.max(55,bg),.94,2.45);
+  const raw=v*gain,light=raw<=222?raw:222+30*(1-Math.exp(-(raw-222)/30));
+  const weight=clamp(v/Math.max(55,bg),0,1),chroma=clamp(gain,.95,1.55),dr=(r-g-at(cr,tx,ty)*.72*weight)*chroma,db=(b-g-at(cb,tx,ty)*.72*weight)*chroma;
+  const green=light-.299*dr-.114*db;data[i]=Math.round(clamp(green+dr,0,255));data[i+1]=Math.round(clamp(green,0,255));data[i+2]=Math.round(clamp(green+db,0,255));
+ }}
+ return {...img,data,color_enhancement:'adaptive_paper_v13'};
+}
