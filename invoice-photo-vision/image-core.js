@@ -234,6 +234,63 @@ function curvedPaper(src,maxSide=1100){
  return {width,height,data:out,cropped:true,geometry_source:"curved_paper_mesh",quality:"cropped",missing_fraction:0,deskew_degrees:0,paper_extent:true};
 }
 
+function clippedPaper(src,maxSide=1100){
+ const {width:w,height:h,data}=src,s=Math.min(1,420/Math.max(w,h)),tw=Math.round(w*s),th=Math.round(h*s);
+ const c=new Float32Array(tw*th),med=a=>a.sort((a,b)=>a-b)[Math.floor(a.length/2)];
+ for(let y=0;y<th;y++)for(let x=0;x<tw;x++){const i=(Math.round(y*(h-1)/(th-1))*w+Math.round(x*(w-1)/(tw-1)))*4;c[y*tw+x]=(data[i]-data[i+1])/Math.max(40,data[i]+data[i+1]);}
+ const inside=[];for(let y=Math.floor(th*.24);y<th*.72;y+=3)for(let x=Math.floor(tw*.24);x<tw*.76;x+=3)inside.push(c[y*tw+x]);
+ const paper=med(inside),cut=Math.max(.055,paper+.045);if(paper>.035)return null;
+ // Find sustained warm background followed by sustained non-warm paper, only from the image edge.
+ // Uncertain scanlines keep every pixel. No estimated missing corner is filled in.
+ function edge(side){const horizontal=side%2===0,n=horizontal?tw:th,len=horizontal?th:tw,raw=new Int32Array(n).fill(-1),out=new Int32Array(n);
+  const get=(i,j)=>c[horizontal?((side===0?j:len-1-j)*tw+i):(i*tw+(side===3?j:len-1-j))];
+  for(let i=0;i<n;i++){
+   let warm=0;for(let j=0;j<5;j++)warm+=get(i,j)>=cut;if(warm<4)continue;
+   let hits=0;for(let j=0;j<Math.floor(len*.23);j++){
+    hits+=get(i,j)>=cut;if(j<4)continue;
+    let after=0,before=0;for(let k=0;k<6;k++){after+=get(i,j+k)<cut;before+=get(i,j-k>=0?j-k:0)>=cut;}
+    if(hits/(j+1)<.76)break;
+    if(after>=5&&before>=3){raw[i]=j;break;}
+   }
+  }
+  // Require neighbouring evidence on both sides; pad outwards to retain the actual paper edge.
+  for(let i=3;i<n-3;i++){if(raw[i]<0)continue;const nearby=Array.from(raw.slice(i-3,i+4)).filter(v=>v>=0&&Math.abs(v-raw[i])<=5);if(nearby.length>=5)out[i]=Math.max(0,Math.min(...nearby)-3);}
+  // Bridge short gaps only when flanked by matching observed edge positions.
+  for(let i=0;i<n;){if(out[i]){i++;continue;}const a=i;while(i<n&&!out[i])i++;if(a>0&&i<n&&i-a<=Math.ceil(n*.045)&&Math.abs(out[a-1]-out[i])<=5){const v=Math.max(0,Math.min(out[a-1],out[i])-2);for(let k=a;k<i;k++)out[k]=v;}}
+  return out;
+ }
+ const T=edge(0),R=edge(1),B=edge(2),L=edge(3);
+ const support=a=>a.reduce((n,v)=>n+(v>0),0)/a.length;
+ if(support(T)<.45||support(B)<.45||Math.max(support(L),support(R))<.20)return null;
+ if(Math.min(support(L),support(R))>.88)return null;
+ const central=a=>Array.from(a.slice(Math.floor(a.length*.10),Math.ceil(a.length*.90)));
+ // Top/bottom global trimming only with overwhelming warm-floor evidence, including corners.
+ const trim=(a,side)=>{const votes=central(a).filter(v=>v>0).sort((a,b)=>a-b);if(votes.length<.85*central(a).length)return 0;let n=Math.max(0,votes[Math.floor(votes.length*.05)]-2);for(;n>0;n--){let warm=0,total=0;for(let y=0;y<n;y++)for(let x=0;x<tw;x++){warm+=c[(side===0?y:th-1-y)*tw+x]>=cut;total++;}if(warm/total>=.94)return n;}return 0;};
+ const top=trim(T,0),bottom=trim(B,2);
+ if(top+bottom<3)return null;
+ const scale=Math.min(1,maxSide/Math.max(w,h)),ow=Math.round(w*scale),oh=Math.round(h*scale);
+ const y0=Math.floor(top*(oh-1)/(th-1)),y1=oh-1-Math.floor(bottom*(oh-1)/(th-1));
+ if(y1-y0<oh*.60)return null;
+ return {T,R,B,L,tw,th,y0,y1,ow,oh,support:[support(T),support(R),support(B),support(L)]};
+}
+
+function clipRaster(out,mask,bands,maxSide){
+ const {T,R,B,L,tw,th,y0,y1,ow,oh}=mask;
+ if(out.width!==ow||out.height!==oh)return null;
+ const data=new Uint8Array(out.data);
+ let removed=0;
+ for(let y=0;y<oh;y++)for(let x=0;x<ow;x++){
+  const tx=Math.round(x*(tw-1)/(ow-1)),ty=Math.round(y*(th-1)/(oh-1));
+  if(ty<T[tx]||ty>th-1-B[tx]||tx<L[ty]||tx>tw-1-R[ty]){const i=(y*ow+x)*4;data.fill(255,i,i+4);removed++;}
+ }
+ if(removed<ow*oh*.008||removed>ow*oh*.30)return null;
+ // Keep the existing fold correction on the full captured raster before trimming verified floor strips.
+ const masked={...out,data},fixed=foldRaster(masked,bands,maxSide),page=fixed||masked;
+ const start=Math.floor(y0*(page.height-1)/(oh-1)),end=Math.ceil(y1*(page.height-1)/(oh-1));
+ const height=end-start+1;
+ return {...page,height,data:page.data.slice(start*page.width*4,(end+1)*page.width*4),cropped:true,geometry_source:"clipped_paper_mask",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:fixed?bands.length:0,deskew_degrees:0};
+}
+
 export function correctPixels(src,proposal,maxSide=1440){
  if(!Number.isSafeInteger(src.width)||!Number.isSafeInteger(src.height)||src.width<32||src.height<32||src.width*src.height>8_000_000||src.data.length!==src.width*src.height*4)throw Error("IMAGE_DIMENSIONS");
  // Use multiple printed grid lines for projective axes; four separately observed
@@ -256,6 +313,7 @@ export function correctPixels(src,proposal,maxSide=1440){
  const bands=upright?foldReference(src):null;
  if(upright&&(bands||gridPage(src))){const mesh=curvedPaper(src,maxSide);if(mesh)return {...mesh,residual_degrees:lineAngle(thumbnail(mesh)),fold_bands:bands?.length||0};}
  let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
+ if(bands){const partial=clippedPaper(src,maxSide);if(partial){const scan=clipRaster(out,partial,bands,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
  if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
  const residual=lineAngle(thumbnail(out));
  return {...lightSharpen(out),geometry_source:"full_frame",quality:"boundary_uncertain",residual_degrees:residual,deskew_degrees:0};
