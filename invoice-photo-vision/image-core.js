@@ -271,24 +271,26 @@ function clippedPaper(src,maxSide=1100){
  const scale=Math.min(1,maxSide/Math.max(w,h)),ow=Math.round(w*scale),oh=Math.round(h*scale);
  const y0=Math.floor(top*(oh-1)/(th-1)),y1=oh-1-Math.floor(bottom*(oh-1)/(th-1));
  if(y1-y0<oh*.60)return null;
- return {T,R,B,L,tw,th,y0,y1,ow,oh,support:[support(T),support(R),support(B),support(L)]};
+ return {T,R,B,L,tw,th,c,cut,y0,y1,ow,oh,support:[support(T),support(R),support(B),support(L)]};
 }
 
 function clipRaster(out,mask,bands,maxSide){
- const {T,R,B,L,tw,th,y0,y1,ow,oh}=mask;
- if(out.width!==ow||out.height!==oh)return null;
- const data=new Uint8Array(out.data);
- let removed=0;
- for(let y=0;y<oh;y++)for(let x=0;x<ow;x++){
-  const tx=Math.round(x*(tw-1)/(ow-1)),ty=Math.round(y*(th-1)/(oh-1));
-  if(ty<T[tx]||ty>th-1-B[tx]||tx<L[ty]||tx>tw-1-R[ty]){const i=(y*ow+x)*4;data.fill(255,i,i+4);removed++;}
- }
- if(removed<ow*oh*.008||removed>ow*oh*.30)return null;
- // Keep the existing fold correction on the full captured raster before trimming verified floor strips.
- const masked={...out,data},fixed=foldRaster(masked,bands,maxSide),page=fixed||masked;
- const start=Math.floor(y0*(page.height-1)/(oh-1)),end=Math.ceil(y1*(page.height-1)/(oh-1));
- const height=end-start+1;
- return {...page,height,data:page.data.slice(start*page.width*4,(end+1)*page.width*4),cropped:true,geometry_source:"clipped_paper_mask",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:fixed?bands.length:0,deskew_degrees:0};
+ const {T,R,B,L,tw,th,c,cut}=mask,{width:w,height:h,data:src}=out;
+ const at=(a,x)=>{x=Math.max(0,Math.min(a.length-1,x));const i=Math.floor(x),j=Math.min(i+1,a.length-1),f=x-i;return a[i]*(1-f)+a[j]*f;};
+ function extend(a,side){const n=a.length,b=Float64Array.from(a);for(let i=0;i<n;i++){if(b[i]>0)continue;let near=-1;for(let d=1;d<=Math.ceil(n*.14);d++){if(i-d>=0&&a[i-d]>0){near=i-d;break;}if(i+d<n&&a[i+d]>0){near=i+d;break;}}if(near<0)continue;const goal=Math.floor(a[near]);let j=0;for(;j<goal;j++){const idx=side===0?j*tw+i:side===2?(th-1-j)*tw+i:side===3?i*tw+j:i*tw+tw-1-j;if(c[idx]<cut)break;}b[i]=Math.max(0,j-2);}return b;}
+ // Smooth towards the exterior only; never deepen a crop beyond the observed strip.
+ const smooth=(a,slope)=>{const b=Float64Array.from(a);for(let i=1;i<b.length;i++)b[i]=Math.min(b[i],b[i-1]+slope);for(let i=b.length-2;i>=0;i--)b[i]=Math.min(b[i],b[i+1]+slope);const r=new Float64Array(b.length);for(let i=0;i<b.length;i++){let sum=0,n=0;for(let j=Math.max(0,i-4);j<=Math.min(b.length-1,i+4);j++){sum+=b[j];n++;}r[i]=Math.min(b[i],sum/n);}return r;};
+ const l=smooth(extend(L,3),.22),r=smooth(extend(R,1),.22),t=extend(T,0),b=extend(B,2);
+ const sx=(u,y)=>at(l,y)+u*(tw-1-at(l,y)-at(r,y));
+ const tt=new Float64Array(tw),bb=new Float64Array(tw);
+ for(let x=0;x<tw;x++){const u=x/(tw-1);for(let y=0;y<th*.23;y++){if(y>=at(t,sx(u,y))-1)break;tt[x]=y+1;}for(let y=0;y<th*.23;y++){if(y>=at(b,sx(u,th-1-y))-1)break;bb[x]=y+1;}}
+ const top=smooth(tt,.12),bottom=smooth(bb,.12);
+ const mean=a=>a.reduce((s,v)=>s+v,0)/a.length,dx=mean(l)+mean(r),dy=mean(top)+mean(bottom);
+ if(dx/tw+dy/th<.008||dx/tw+dy/th>.30)return null;
+ const scale=Math.min(1,maxSide/Math.max(w,h)),width=Math.round(w*(1-dx/(tw-1))*scale),height=Math.round(h*(1-dy/(th-1))*scale);if(width<32||height<32)return null;const data=new Uint8Array(width*height*4);
+ // Monotonic separable inverse map; every output pixel samples captured data.
+ for(let x=0;x<width;x++){const u=x/(width-1),lo=at(top,u*(tw-1)),hi=th-1-at(bottom,u*(tw-1));for(let y=0;y<height;y++){const ty=lo+(hi-lo)*y/(height-1),tx=sx(u,ty),xx=Math.max(0,Math.min(w-1,tx*(w-1)/(tw-1))),yy=Math.max(0,Math.min(h-1,ty*(h-1)/(th-1))),ix=Math.floor(xx),iy=Math.floor(yy),jx=Math.min(w-1,ix+1),jy=Math.min(h-1,iy+1),fx=xx-ix,fy=yy-iy,i=(y*width+x)*4;for(let k=0;k<3;k++)data[i+k]=Math.round((src[(iy*w+ix)*4+k]*(1-fx)+src[(iy*w+jx)*4+k]*fx)*(1-fy)+(src[(jy*w+ix)*4+k]*(1-fx)+src[(jy*w+jx)*4+k]*fx)*fy);data[i+3]=255;}}
+ return {width,height,data,cropped:true,geometry_source:"clipped_paper_mesh",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
 }
 
 export function correctPixels(src,proposal,maxSide=1440){
@@ -313,7 +315,7 @@ export function correctPixels(src,proposal,maxSide=1440){
  const bands=upright?foldReference(src):null;
  if(upright&&(bands||gridPage(src))){const mesh=curvedPaper(src,maxSide);if(mesh)return {...mesh,residual_degrees:lineAngle(thumbnail(mesh)),fold_bands:bands?.length||0};}
  let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
- if(bands){const partial=clippedPaper(src,maxSide);if(partial){const scan=clipRaster(out,partial,bands,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
+ if(bands){const partial=clippedPaper(src,maxSide);if(partial){const scan=clipRaster(src,partial,bands,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
  if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
  const residual=lineAngle(thumbnail(out));
  return {...lightSharpen(out),geometry_source:"full_frame",quality:"boundary_uncertain",residual_degrees:residual,deskew_degrees:0};

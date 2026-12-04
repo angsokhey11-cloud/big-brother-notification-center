@@ -192,13 +192,13 @@ Deno.serve(async(req:Request)=>{
      const meshScans=items?.filter((x:any)=>x.vision_result?.geometry_source==="curved_paper_mesh").length||0;
      const foldScans=items?.filter((x:any)=>x.vision_result?.geometry_source==="fold_mesh_full_frame").length||0;
      const clippedScans=items?.filter((x:any)=>Number(x.vision_result?.scan_missing_fraction)>0).length||0;
-     const partialScans=items?.filter((x:any)=>x.vision_result?.geometry_source==="clipped_paper_mask").length||0;
+     const partialScans=items?.filter((x:any)=>["clipped_paper_mask","clipped_paper_mesh"].includes(x.vision_result?.geometry_source)).length||0;
      const fullFrame=items?.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement").length||0;
      const deskewed=items?.filter((x:any)=>x.vision_result?.geometry==="deskewed_full_frame").length||0;
      const boundaryWarnings=items?.filter((x:any)=>["boundary_uncertain","deskewed_boundary_uncertain"].includes(x.vision_result?.image_quality))||[];
      const uncropped=boundaryWarnings.filter((x:any)=>x.vision_result?.geometry==="full_frame_enhancement");
      const reasons:Record<string,string>={BOUNDARY_CONFLICT:"paper boundary estimates disagree",NO_SAFE_BOUNDARY:"no safe four-corner boundary",WARP_SIZE_GUARD:"crop size safety guard",PAPER_CONTINUES_OUTSIDE:"paper continues beyond proposed crop",POSSIBLE_INK_OUTSIDE:"possible handwriting or printed marks outside crop"};
-     const cropDetails=boundaryWarnings.slice(0,8).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+(x.vision_result?.geometry_source==="clipped_paper_mask"?"partial scan; captured margins only, inspect original":reasons[x.vision_result?.geometry_reason]||"uncertain paper boundary")).join("\n");
+     const cropDetails=boundaryWarnings.slice(0,8).map((x:any)=>"• "+(x.invoice_no?"INV-"+x.invoice_no:"Message "+x.source_message_id)+" — "+(["clipped_paper_mask","clipped_paper_mesh"].includes(x.vision_result?.geometry_source)?"partial scan; captured margins only, inspect original":reasons[x.vision_result?.geometry_reason]||"uncertain paper boundary")).join("\n");
      const qualityNote=boundaryWarnings.length?"\n"+uncropped.length+" photos enhanced without cropping; "+(boundaryWarnings.length-uncropped.length-partialScans)+" other crops with possible residual tilt; "+partialScans+" partial scans (paper may extend outside photo). No content was intentionally removed when a safe crop could not be established.\n"+(cropDetails?cropDetails+"\n":""):"";
      const originalFallback=items?.filter((x:any)=>x.vision_result?.correction_error).length||0;
      const description=(x:any)=>x.vision_result?.error==="DATE_OUTLIER_REVIEW"?"Unusual handwritten date; independent AI check needs confirmation":x.vision_result?.error==="SAME_SERIAL_CHECK_PICTURES"?"Same date/serial on another picture; compare originals":x.vision_result?.error?"AI processing unavailable or failed":String(x.vision_result?.proposal?.reason||"Uncertain number or date").slice(0,100);
@@ -207,7 +207,7 @@ Deno.serve(async(req:Request)=>{
      const quick=usedAI&&count>0&&ready===count;
      const buttons:any[][]=[];
      if(quick)buttons.push([{text:partialScans?"✅ Send incl. partial scans":fullFrame||originalFallback?"✅ Send incl. uncropped":"✅ Approve & Send",callback_data:"bbpic:"+b.batch_id+":"+noticeAt.getTime()}]);
-     buttons.push([{text:"📋 Review Pictures",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=gemini-pilot-20261203"}}]);
+     buttons.push([{text:"📋 Review Pictures",web_app:{url:"https://angsokhey11-cloud.github.io/big-brother-notification-center/invoice-photo-review.html?v=scanner-v12-20261204"}}]);
      try{
        await tg("sendMessage",{
          chat_id:b.reviewer_telegram_user_id,

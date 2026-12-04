@@ -433,7 +433,7 @@ function showSummary(){
   if(i.review_state==="ai_proposed"){const ai=document.createElement("span");ai.textContent="AI recognized · batch approval required";info.append(ai);}
   if(i.vision_reason){const reason=document.createElement("span");reason.textContent="AI: "+i.vision_reason;info.append(reason);}
   if(i.has_edit){const edited=document.createElement("span");edited.textContent="✂ Edited picture";info.append(edited);}
-  if(["boundary_uncertain","deskewed_boundary_uncertain"].includes(i.image_quality)){const quality=document.createElement("span");quality.textContent="⚠ Paper edge uncertain — inspect partial or full-frame edit";info.append(quality);}
+  if(["boundary_uncertain","deskewed_boundary_uncertain"].includes(i.image_quality)){const quality=document.createElement("span");quality.textContent=i.vision_geometry==="partial_crop"?"⚠ Partial scan — captured paper only; inspect original":"⚠ Paper edge uncertain — safe full-frame edit retained";info.append(quality);}
   const edit=document.createElement("button");edit.type="button";edit.textContent="Edit";
   edit.onclick=()=>{index=items.findIndex(x=>x===i);render()};
   row.append(info,edit);el("summaryList").append(row);
