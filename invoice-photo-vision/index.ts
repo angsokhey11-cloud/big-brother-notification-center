@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import {createClient} from "npm:@supabase/supabase-js@2.49.10";
 import {geminiRequest,extractGemini} from "./vision-core.js";
-import {correctPixels,flattenDocumentLighting} from "./image-core.js";
+import {inspectDocumentScan} from "./image-core.js";
 import {frameScan} from "./scan-frame.js";
 import jpeg from "npm:jpeg-js@0.4.4";
 const val=(v:unknown)=>String(v??"").trim();
@@ -86,17 +86,17 @@ Deno.serve(async(req:Request)=>{
    if(photo.sha256!==meta.sha256)throw Error("PHOTO_CHANGED");
    if(photo.mime!=="image/jpeg")throw Error("CORRECTION_FORMAT");
    const decoded=jpeg.decode(photo.bytes,{useTArray:true,formatAsRGBA:true,maxResolutionInMP:8,maxMemoryUsageInMB:100});
-   const edited=frameScan(flattenDocumentLighting(correctPixels(decoded,meta.proposal,1100)));
+   const edited=frameScan(inspectDocumentScan(decoded,meta.proposal,meta.correction_retry?850:1100,Boolean(meta.correction_retry)));
    const jpg=jpeg.encode(edited,90).data;
    if(!jpg.length||jpg.length>5_000_000)throw Error("EDIT_SIZE");
    uploaded=batch.batch_id+"/"+id+"-vision-"+crypto.randomUUID()+".jpg";
    const {error:se}=await client.storage.from("bb-invoice-photo-edits").upload(uploaded,jpg,{contentType:"image/jpeg",upsert:false});
    if(se)throw se;
    const geometry=["clipped_paper_mesh","observed_paper_box"].includes(edited.geometry_source)?"partial_crop":edited.cropped?"perspective_crop":edited.deskew_degrees?"deskewed_full_frame":"full_frame_enhancement";
-   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:15,color_enhancement:edited.color_enhancement,fold_bands:edited.fold_bands||0,paper_extent:edited.paper_extent===true,captured_extent_only:edited.captured_extent_only===true,grid_lines:edited.grid_lines||null,scan_missing_fraction:edited.missing_fraction||0,scan_mode:edited.scan_mode,scan_margin:edited.scan_margin||0,image_quality:edited.quality,residual_degrees:edited.residual_degrees||0,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
+   const {data:updated,error:ue}=await client.from("bb_invoice_photo_queue").update({status:"pending",edited_image_path:uploaded,vision_result:{...meta,geometry,correction_error:false,image_engine:16,quality_inspection:edited.quality_inspection,quality_reason:edited.quality_reason,color_enhancement:edited.color_enhancement,fold_bands:edited.fold_bands||0,paper_extent:edited.paper_extent===true,captured_extent_only:edited.captured_extent_only===true,grid_lines:edited.grid_lines||null,scan_missing_fraction:edited.missing_fraction||0,scan_mode:edited.scan_mode,scan_margin:edited.scan_margin||0,image_quality:edited.quality,residual_degrees:edited.residual_degrees||0,geometry_source:edited.geometry_source,deskew_degrees:edited.deskew_degrees||0}}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","processing").eq("vision_started_at",started).eq("review_state","ai_proposed").select("queue_id");
    if(ue||!updated?.length)throw Error("EDIT_NOT_SAVED");
    uploaded="";
-   console.info("Invoice edit outcome",JSON.stringify({batch:batch.batch_id,queue_id:id,engine:15,color_enhancement:edited.color_enhancement,fold_bands:edited.fold_bands||0,paper_extent:edited.paper_extent===true,grid_lines:edited.grid_lines||null,missing_fraction:edited.missing_fraction||0,scan_mode:edited.scan_mode,geometry,reason:edited.geometry_source==="grid_paper_edges"?"GRID_RECTIFIED":edited.geometry_source==="curved_paper_mesh"?"CURVED_PAPER_MESH":edited.geometry_source==="observed_paper_box"?"OBSERVED_PAPER_BOX":edited.geometry_source==="clipped_paper_mesh"?"CAPTURED_EXTENT_PARTIAL":edited.geometry_source==="fold_mesh_full_frame"?"PARTIAL_FOLD_DEWARP":"UNVERIFIED_GRID_FULL_FRAME",source:edited.geometry_source,input:[decoded.width,decoded.height],output:[edited.width,edited.height],residual:edited.residual_degrees}));
+   console.info("Invoice edit outcome",JSON.stringify({batch:batch.batch_id,queue_id:id,engine:16,quality_inspection:edited.quality_inspection,quality_reason:edited.quality_reason,color_enhancement:edited.color_enhancement,fold_bands:edited.fold_bands||0,paper_extent:edited.paper_extent===true,grid_lines:edited.grid_lines||null,missing_fraction:edited.missing_fraction||0,scan_mode:edited.scan_mode,geometry,reason:edited.geometry_source==="grid_paper_edges"?"GRID_RECTIFIED":edited.geometry_source==="curved_paper_mesh"?"CURVED_PAPER_MESH":edited.geometry_source==="observed_paper_box"?"OBSERVED_PAPER_BOX":edited.geometry_source==="clipped_paper_mesh"?"CAPTURED_EXTENT_PARTIAL":edited.geometry_source==="fold_mesh_full_frame"?"PARTIAL_FOLD_DEWARP":"UNVERIFIED_GRID_FULL_FRAME",source:edited.geometry_source,input:[decoded.width,decoded.height],output:[edited.width,edited.height],residual:edited.residual_degrees}));
    return json({ok:true,ready:true,geometry});
   }
   const {data:cl,error:ce}=await client.from("bb_invoice_photo_queue").update({status:"processing",vision_started_at:started}).eq("queue_id",id).eq("review_batch_id",batch.batch_id).eq("status","pending").eq("review_state","pending_review").is("vision_started_at",null).select("queue_id");
@@ -114,7 +114,7 @@ Deno.serve(async(req:Request)=>{
   return json({ok:true,ready,geometry,usage:result.usage});
  }catch(e){
   if(uploaded)await client.storage.from("bb-invoice-photo-edits").remove([uploaded]).catch(()=>{});
-  const reason=e instanceof Error&&/^GEMINI_HTTP_\d+$/.test(e.message)?e.message:"VISION_PROCESSING_FAILED";
+  const reason=e instanceof Error&&/^(GEMINI_HTTP_\d+|CORRECTION_FORMAT|PHOTO_CHANGED|EDIT_SIZE|IMAGE_DIMENSIONS|IMAGE_GEOMETRY|SCAN_DIMENSIONS)$/.test(e.message)?e.message:"VISION_PROCESSING_FAILED";
   if(claimed)await client.from("bb_invoice_photo_queue").update(dateCheck?{status:"failed",review_state:"pending_review",vision_result:{...claimed.meta,date_check:"failed",error:"DATE_OUTLIER_REVIEW"}}:correction?{status:"pending",vision_result:{...claimed.meta,geometry:"original",correction_error:true,correction_reason:reason}}:{status:"failed",vision_result:{provider:"gemini",model:MODEL,error:reason}}).eq("queue_id",claimed.id).eq("review_batch_id",claimed.batch).eq("vision_started_at",claimed.started).eq("status","processing");
   console.warn("Invoice Vision job failed",reason);
   return json({error:reason},502);

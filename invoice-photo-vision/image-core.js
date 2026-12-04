@@ -157,12 +157,12 @@ function warpPixels(src,proposal,maxSide=1440){
   for(let ch=0;ch<3;ch++){
    const value=((src.data[i00+ch]*(1-fx)+src.data[i10+ch]*fx)*(1-fy)+(src.data[i01+ch]*(1-fx)+src.data[i11+ch]*fx)*fy);
    // Shared local luminance gain and modest channel correction preserve ink colors.
-   const bright=value*gain*balance[ch];
-   data[oi+ch]=Math.round(clamp(bright<200?bright+(bright-180)*.035:bright,0,255));
+   const bright=proposal.raw_pixels?value:value*gain*balance[ch];
+   data[oi+ch]=Math.round(clamp(proposal.raw_pixels?bright:bright<200?bright+(bright-180)*.035:bright,0,255));
   }
   data[oi+3]=255;
  }
- return {width:dw,height:dh,data,cropped:crop,missing_fraction:missing/(dw*dh)};
+ return {width:dw,height:dh,data,cropped:crop,missing_fraction:missing/(dw*dh),source_boundary:pts.map(p=>[p.x/(w-1),p.y/(h-1)])};
 }
 
 function curvedPaper(src,maxSide=1100){
@@ -231,7 +231,7 @@ function curvedPaper(src,maxSide=1100){
   for(let k=0;k<3;k++)out[i+k]=Math.round((data[(b*w+a)*4+k]*(1-dx)+data[(b*w+c)*4+k]*dx)*(1-dy)+(data[(d*w+a)*4+k]*(1-dx)+data[(d*w+c)*4+k]*dx)*dy);
   out[i+3]=255;
  }
- return {width,height,data:out,cropped:true,geometry_source:"curved_paper_mesh",quality:"cropped",missing_fraction:0,deskew_degrees:0,paper_extent:true};
+ return {width,height,data:out,cropped:true,source_boundary:perimeter.map(p=>[p[0]/(tw-1),p[1]/(th-1)]),geometry_source:"curved_paper_mesh",quality:"cropped",missing_fraction:0,deskew_degrees:0,paper_extent:true};
 }
 
 function clippedPaper(src,maxSide=1100){
@@ -290,7 +290,9 @@ function clipRaster(out,mask,bands,maxSide){
  const scale=Math.min(1,maxSide/Math.max(w,h)),width=Math.round(w*(1-dx/(tw-1))*scale),height=Math.round(h*(1-dy/(th-1))*scale);if(width<32||height<32)return null;const data=new Uint8Array(width*height*4);
  // Monotonic separable inverse map; every output pixel samples captured data.
  for(let x=0;x<width;x++){const u=x/(width-1),lo=at(top,u*(tw-1)),hi=th-1-at(bottom,u*(tw-1));for(let y=0;y<height;y++){const ty=lo+(hi-lo)*y/(height-1),tx=sx(u,ty),xx=Math.max(0,Math.min(w-1,tx*(w-1)/(tw-1))),yy=Math.max(0,Math.min(h-1,ty*(h-1)/(th-1))),ix=Math.floor(xx),iy=Math.floor(yy),jx=Math.min(w-1,ix+1),jy=Math.min(h-1,iy+1),fx=xx-ix,fy=yy-iy,i=(y*width+x)*4;for(let k=0;k<3;k++)data[i+k]=Math.round((src[(iy*w+ix)*4+k]*(1-fx)+src[(iy*w+jx)*4+k]*fx)*(1-fy)+(src[(jy*w+ix)*4+k]*(1-fx)+src[(jy*w+jx)*4+k]*fx)*fy);data[i+3]=255;}}
- return {width,height,data,cropped:true,geometry_source:"clipped_paper_mesh",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
+ const edge=(u,v)=>{const lo=at(top,u*(tw-1)),hi=th-1-at(bottom,u*(tw-1)),y=lo+(hi-lo)*v;return [sx(u,y)/(tw-1),y/(th-1)];};
+ const source_boundary=[];for(let i=0;i<=32;i++)source_boundary.push(edge(i/32,0));for(let i=1;i<=32;i++)source_boundary.push(edge(1,i/32));for(let i=31;i>=0;i--)source_boundary.push(edge(i/32,1));for(let i=31;i>0;i--)source_boundary.push(edge(0,i/32));
+ return {width,height,data,cropped:true,source_boundary,geometry_source:"clipped_paper_mesh",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
 }
 
 // V15: independent observed-paper extent, after existing verified scan modes.
@@ -323,7 +325,7 @@ function rasterPaperBox(src,box,maxSide){
  if(width<32||height<32)return null;
  const data=new Uint8Array(width*height*4);
  for(let y=0;y<height;y++){const yy=y0+y*(sh-1)/(height-1),iy=Math.floor(yy),jy=Math.min(y1,iy+1),fy=yy-iy;for(let x=0;x<width;x++){const xx=x0+x*(sw-1)/(width-1),ix=Math.floor(xx),jx=Math.min(x1,ix+1),fx=xx-ix,k=(y*width+x)*4;for(let c=0;c<4;c++)data[k+c]=Math.round((src.data[(iy*src.width+ix)*4+c]*(1-fx)+src.data[(iy*src.width+jx)*4+c]*fx)*(1-fy)+(src.data[(jy*src.width+ix)*4+c]*(1-fx)+src.data[(jy*src.width+jx)*4+c]*fx)*fy);}}
- return {width,height,data,cropped:true,geometry_source:"observed_paper_box",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
+ return {width,height,data,cropped:true,source_boundary:[[x0/(src.width-1),y0/(src.height-1)],[x1/(src.width-1),y0/(src.height-1)],[x1/(src.width-1),y1/(src.height-1)],[x0/(src.width-1),y1/(src.height-1)]],geometry_source:"observed_paper_box",quality:"boundary_uncertain",paper_extent:false,captured_extent_only:true,missing_fraction:0,fold_bands:0,deskew_degrees:0};
 }
 
 export function correctPixels(src,proposal,maxSide=1440){
@@ -334,7 +336,7 @@ export function correctPixels(src,proposal,maxSide=1440){
   const scan=gridPage(src);
   if(scan&&validQuad(scan.corners.map(p=>({x:(p.x+35)/1.07,y:(p.y+35)/1.07})))&&
    (!proposal.page_complete||!validQuad(proposal.corners)||scan.corners.every((p,i)=>Math.hypot(p.x-proposal.corners[i].x,p.y-proposal.corners[i].y)<=200))){
-   const candidate=warpPixels(src,{corners:scan.corners,page_complete:true,rotation:0,grid_verified:true},maxSide);
+   const candidate=warpPixels(src,{corners:scan.corners,page_complete:true,rotation:0,grid_verified:true,raw_pixels:true},maxSide);
    if(candidate.cropped&&candidate.missing_fraction<=.018){
     const residual=lineAngle(thumbnail(candidate));
     if(Math.abs(residual)<2)return {...lightSharpen(candidate),geometry_source:"grid_paper_edges",quality:"cropped",residual_degrees:residual,deskew_degrees:0,grid_lines:[scan.horizontal,scan.vertical]};
@@ -347,7 +349,7 @@ export function correctPixels(src,proposal,maxSide=1440){
  const upright=proposal.rotation===0||proposal.rotation==null;
  const bands=upright?foldReference(src):null;
  if(upright&&(bands||gridPage(src))){const mesh=curvedPaper(src,maxSide);if(mesh)return {...mesh,residual_degrees:lineAngle(thumbnail(mesh)),fold_bands:bands?.length||0};}
- let out=warpPixels(src,{corners:null,page_complete:false,rotation:proposal.rotation},maxSide);
+ let out=rawFullFrame(src,proposal.rotation,maxSide);
  if(bands){const partial=clippedPaper(src,maxSide);if(partial){const scan=clipRaster(src,partial,bands,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
  if(upright){const box=observedPaperBox(src,proposal,maxSide);if(box){const scan=rasterPaperBox(src,box,maxSide);if(scan)return {...scan,residual_degrees:lineAngle(thumbnail(scan))};}}
  if(bands){const fixed=foldRaster(out,bands,maxSide);if(fixed)return {...lightSharpen(fixed),residual_degrees:lineAngle(thumbnail(fixed))};}
@@ -401,4 +403,48 @@ export function flattenDocumentLighting(img){
  const chroma=clamp(gain,.94,1.65),dr=(r-g-rc*v*.8)*chroma,db=(b-g-bc*v*.8)*chroma,green=light-.299*dr-.114*db;
  data[i]=Math.round(clamp(green+dr,0,255));data[i+1]=Math.round(clamp(green,0,255));data[i+2]=Math.round(clamp(green+db,0,255));}
  return {...img,data,color_enhancement:'edge_aware_lighting_v14'};
+}
+
+function cropAudit(src,poly,proposal){
+ if(!Array.isArray(poly)||poly.length<4||poly.some(p=>!Number.isFinite(p[0])||!Number.isFinite(p[1])))return "MISSING_SOURCE_BOUNDARY";
+ // Point-in-polygon with a small tolerance for raster sampling.
+ const inside=(x,y,pad=0)=>{let hit=false;for(let i=0,j=poly.length-1;i<poly.length;j=i++){const a=poly[j],b=poly[i],dx=b[0]-a[0],dy=b[1]-a[1],t=Math.max(0,Math.min(1,((x-a[0])*dx+(y-a[1])*dy)/Math.max(1e-12,dx*dx+dy*dy)));if((x-a[0]-t*dx)**2+(y-a[1]-t*dy)**2<=pad*pad)return true;if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])hit=!hit;}return hit;};
+ if(proposal?.page_complete&&Array.isArray(proposal.corners)&&proposal.corners.length===4){const c=proposal.corners.map(p=>[p.x/1000,p.y/1000]);for(let i=0;i<4;i++)for(let j=0;j<=16;j++){const a=c[i],b=c[(i+1)%4],t=j/16;if(!inside(a[0]*(1-t)+b[0]*t,a[1]*(1-t)+b[1]*t,.012))return "PROPOSED_PAPER_OUTSIDE_CROP";}}
+ const {width:w,height:h,data}=src,step=Math.max(1,Math.floor(Math.min(w,h)/340)),get=(x,y)=>{const i=(y*w+x)*4;return [data[i],data[i+1],data[i+2]];},lum=c=>.299*c[0]+.587*c[1]+.114*c[2];
+ let removed=0,paper=0,ink=0;const bins=new Uint16Array(36);
+ for(let y=step*2;y<h-step*2;y+=step)for(let x=step*2;x<w-step*2;x+=step){if(inside(x/(w-1),y/(h-1),.003))continue;removed++;const c=get(x,y),v=lum(c),n=[get(x-step*2,y),get(x+step*2,y),get(x,y-step*2),get(x,y+step*2)];
+  const pale=a=>lum(a)>85&&Math.abs(a[0]-a[1])<20&&Math.max(...a)-Math.min(...a)<62;
+  const near=n.filter(pale).length;
+  if(pale(c))paper++;
+  const blue=c[2]-c[0]>12&&c[1]-c[0]>3&&v<220,red=c[0]-c[1]>23&&c[0]-c[2]>15&&near>=2;
+  const stroke=near>=2&&Math.max(...n.map(lum))-v>=17;
+  if((blue&&near>=1)||red||stroke){ink++;const k=Math.min(5,Math.floor(y/h*6))*6+Math.min(5,Math.floor(x/w*6));bins[k]++;}
+ }
+ if(ink>=12&&bins.some(v=>v>=6))return "POSSIBLE_INK_OUTSIDE_CROP";
+ if(removed>=40&&paper/removed>.22)return "POSSIBLE_PAPER_OUTSIDE_CROP";
+ return null;
+}
+function rawFullFrame(src,rotation,maxSide){
+ const w=src.width,h=src.height,s=Math.min(1,maxSide/Math.max(w,h)),ow=Math.round(w*s),oh=Math.round(h*s),rot=[90,180,270].includes(rotation)?rotation:0,width=rot===90||rot===270?oh:ow,height=rot===90||rot===270?ow:oh,data=new Uint8Array(width*height*4);
+ for(let y=0;y<oh;y++)for(let x=0;x<ow;x++){const sx=x*(w-1)/(ow-1),sy=y*(h-1)/(oh-1),ix=Math.floor(sx),iy=Math.floor(sy),jx=Math.min(w-1,ix+1),jy=Math.min(h-1,iy+1),fx=sx-ix,fy=sy-iy,ox=rot===90?oh-1-y:rot===180?ow-1-x:rot===270?y:x,oy=rot===90?x:rot===180?oh-1-y:rot===270?ow-1-x:y,k=(oy*width+ox)*4;for(let c=0;c<3;c++)data[k+c]=Math.round((src.data[(iy*w+ix)*4+c]*(1-fx)+src.data[(iy*w+jx)*4+c]*fx)*(1-fy)+(src.data[(jy*w+ix)*4+c]*(1-fx)+src.data[(jy*w+jx)*4+c]*fx)*fy);data[k+3]=255;}
+ return {width,height,data,cropped:false,geometry_source:"full_frame",quality:"boundary_uncertain",paper_extent:false,missing_fraction:0,deskew_degrees:0};
+}
+function lightingAudit(before,after){
+ const {width:w,height:h,data:a}=before,b=after.data;if(w!==after.width||h!==after.height||a.length!==b.length)return "LIGHTING_DIMENSIONS_CHANGED";
+ const step=Math.max(1,Math.floor(Math.min(w,h)/300)),lum=(d,i)=>.299*d[i]+.587*d[i+1]+.114*d[i+2];let edges=0,lost=0,ink=0,washed=0;
+ for(let y=2*step;y<h-2*step;y+=step)for(let x=2*step;x<w-2*step;x+=step){const i=(y*w+x)*4,v=lum(a,i),q=lum(b,i);const nbr=[i-4*step,i+4*step,i-4*w*step,i+4*w*step],d=Math.max(...nbr.map(j=>lum(a,j)))-v,dd=Math.max(...nbr.map(j=>lum(b,j)))-q;
+ if(d>=12&&d<=120&&v<220){edges++;if(dd<Math.max(3,d*.35))lost++;}
+ if(a[i+2]-a[i]>18||a[i]-a[i+1]>28&&a[i]-a[i+2]>20){ink++;if(Math.max(b[i],b[i+1],b[i+2])-Math.min(b[i],b[i+1],b[i+2])<6)washed++;}
+ }
+ return (edges>100&&lost/edges>.12)||(ink>100&&washed/ink>.10)?"CONTRAST_LOSS":null;
+}
+export function inspectDocumentScan(src,proposal,maxSide=1100,lightOnly=false){
+ let candidate=lightOnly?rawFullFrame(src,proposal.rotation,maxSide):correctPixels(src,proposal,maxSide);
+ let reason=candidate.cropped?cropAudit(src,candidate.source_boundary,proposal):null;
+ if(reason){candidate=rawFullFrame(src,proposal.rotation,maxSide);}
+ const lit=flattenDocumentLighting(candidate);
+ const contrast=lightingAudit(candidate,lit);
+ let out=contrast?{...candidate,color_enhancement:"retained_raw_contrast"}:lit;
+ const quality_inspection=reason?"crop_rejected":contrast?"lighting_rejected":lightOnly?"resource_safe_full_frame":"passed";
+ return {...out,quality:reason||contrast||lightOnly?"boundary_uncertain":out.quality,quality_inspection,quality_reason:reason||contrast||(lightOnly?"RESOURCE_SAFE_FULL_FRAME":null)};
 }
