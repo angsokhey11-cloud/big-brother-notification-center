@@ -37,51 +37,7 @@ begin
     and exists(select 1 from jsonb_array_elements(a->'locations') z where lower(z->>'code')=lower(c.location_code))
     and (lc is null or lower(c.location_code)=lower(lc))
     and (cur='' or upper(coalesce(i.currency,'USD'))=cur)
-    and (q='' or (case when lower(q)~'^cus-[0-9]+
-    and (inv='' or lower(btrim(i.invoice_no))=lower(inv))
-    and (d1 is null or (case when p_date_by='due' then i.due_date else i.invoice_date end)>=d1)
-    and (d2 is null or (case when p_date_by='due' then i.due_date else i.invoice_date end)<=d2)
-    and (mn is null or i.outstanding>=mn) and (mx is null or i.outstanding<=mx)
- ), filtered as materialized (select * from base where p_status='all' or lower(ar_status)=p_status),
- sums as (select currency,count(*) invoice_count,count(distinct customer_id) customer_count,sum(outstanding) outstanding,sum(grand_total) grand_total,sum(amount_paid) amount_paid,count(*) filter(where ar_status='Overdue') overdue_count,coalesce(sum(outstanding) filter(where ar_status='Overdue'),0) overdue,coalesce(sum(outstanding) filter(where ar_status='Processing'),0) processing from filtered group by currency),
- location_sums as (select location_code, max(location_name) location_name,currency,count(*) invoice_count,count(distinct customer_id) customer_count,sum(outstanding) outstanding,sum(grand_total) grand_total,sum(amount_paid) amount_paid,coalesce(sum(outstanding) filter(where ar_status='Overdue'),0) overdue,coalesce(sum(outstanding) filter(where ar_status='Processing'),0) processing,count(*) filter(where ar_status='Overdue') overdue_count from filtered where op='summary' group by location_code,currency),
- grouped as (
- select currency,case op when 'customers' then coalesce(customer_id,'') when 'locations' then location_code else aging end group_key,
- case op when 'customers' then max(customer) when 'locations' then max(location_name) else max(aging) end name,
- count(*) invoice_count,sum(outstanding) outstanding,min(invoice_date) first_invoice_date,max(invoice_date) last_invoice_date
- from filtered where op in ('customers','locations','aging')
- group by currency,case op when 'customers' then coalesce(customer_id,'') when 'locations' then location_code else aging end 
- ), gp as(select * from grouped order by currency,outstanding desc,group_key limit size offset offs),
- ip as(select filtered.*,sum(outstanding) over(partition by customer_id,currency) customer_outstanding,count(*) over(partition by customer_id,currency) customer_invoice_count from filtered order by customer_id,invoice_date,invoice_no,invoice_id limit size offset offs)
- select (select count(*) from filtered),coalesce((select jsonb_agg(to_jsonb(sums) order by currency) from sums),'[]'),
- case when op in ('customers','locations','aging') then coalesce((select jsonb_agg(to_jsonb(gp) order by currency,outstanding desc,group_key) from gp),'[]') when op in ('invoices','invoice') then coalesce((select jsonb_agg(to_jsonb(ip)-'invoice_id'-'request_id' order by invoice_date,invoice_no,invoice_id) from ip),'[]') else '[]'::jsonb end,
- case when op in ('customers','locations','aging') then (select count(*) from grouped) else (select count(*) from filtered) end,
- (select min(invoice_id) from filtered),
- coalesce((select jsonb_agg(to_jsonb(location_sums) order by location_code,currency) from location_sums),'[]'::jsonb)
- into match_count,totals,rows,total_count,iid,breakdown;
- if op in ('invoice','payments','requests') and match_count>1 then return jsonb_build_object('status','ambiguous_invoice','matches',match_count);end if;
- if op in ('invoice','payments','requests') and match_count=0 then return jsonb_build_object('status','no_open_invoice','scope',key);end if;
- if op='requests' and not exists(select 1 from public.bb_serey_users u join public.app_user_module_access m on m.user_id=u.user_id where u.telegram_user_id=p_telegram and lower(m.module_key)='accounts_receivable' and m.can_approve) then return jsonb_build_object('status','approval_required');end if;
- if op='payments' then
-  -- Report invoice allocation, never the full value of a shared payment.
-  with v as(
-   select p.payment_date,p.payment_method,p.bank_payment,p.currency payment_currency,x.currency,sum(x.applied_amount) applied_amount,p.payment_id,coalesce(p.approved_by_name_snapshot,p.entered_by_name_snapshot,'') approved_by
-   from public.payments p join public.payment_allocations x on x.payment_id=p.payment_id where x.invoice_id=iid
-   group by p.payment_date,p.payment_method,p.bank_payment,p.currency,x.currency,p.payment_id,p.approved_by_name_snapshot,p.entered_by_name_snapshot
-   union all
-   select p.payment_date,p.payment_method,p.bank_payment,p.currency,p.currency,p.amount,p.payment_id,coalesce(p.approved_by_name_snapshot,p.entered_by_name_snapshot,'')
-   from public.payments p where p.invoice_id=iid and not exists(select 1 from public.payment_allocations x where x.payment_id=p.payment_id)
-   ),pg as(select * from v order by payment_date desc,payment_id desc,currency limit size offset offs)
-   select (select count(*) from v),coalesce(jsonb_agg(to_jsonb(pg)-'payment_id' order by payment_date desc,payment_id desc,currency),'[]') into total_count,rows from pg;
- elsif op='requests' then
-  with v as(select r.request_id,r.request_date,r.status,r.payment_method,r.request_type,r.requested_by_name_snapshot requested_by,r.reviewed_by_name_snapshot reviewed_by,r.reviewed_at,x.currency,sum(x.requested_amount) requested_amount
-   from public.ar_request_allocations x join public.ar_payment_requests r on r.request_id=x.request_id where x.invoice_id=iid group by r.request_id,r.request_date,r.status,r.payment_method,r.request_type,r.requested_by_name_snapshot,r.reviewed_by_name_snapshot,r.reviewed_at,x.currency),
-   pg as(select * from v order by request_date desc,request_id desc limit size offset offs)
-   select (select count(*) from v),coalesce(jsonb_agg(to_jsonb(pg)-'request_id' order by request_date desc,request_id desc),'[]') into total_count,rows from pg;
- end if;
- return jsonb_build_object('status','ok','operation',op,'scope',key,'location',coalesce(loc->>'name','All authorized locations'),'as_of',today,'invoice',inv,'total',total_count,'invoice_count',match_count,'totals',totals,'location_breakdown',breakdown,'items',rows,'page',p_page,'page_size',size,'has_more',offs+size<total_count);
-end $$;
- then lower(coalesce(i.customer_id,''))=lower(q) else strpos(lower(coalesce(i.customer_name_snapshot,'')),lower(q))>0 or strpos(lower(coalesce(c.customer_name,'')),lower(q))>0 or lower(coalesce(i.customer_id,''))=lower(q) or strpos(lower(i.invoice_no),lower(q))>0 or (char_length(q)>=3 and regexp_replace(lower(coalesce(c.customer_name,'')),'[[:space:][:punct:]​]+','','g')=regexp_replace(lower(q),'[[:space:][:punct:]​]+','','g')) end))
+    and (q='' or (case when lower(q)~'^cus-[0-9]+$' then lower(coalesce(i.customer_id,''))=lower(q) else strpos(lower(coalesce(i.customer_name_snapshot,'')),lower(q))>0 or strpos(lower(coalesce(c.customer_name,'')),lower(q))>0 or lower(coalesce(i.customer_id,''))=lower(q) or strpos(lower(i.invoice_no),lower(q))>0 or (char_length(q)>=3 and regexp_replace(lower(coalesce(c.customer_name,'')),'[[:space:][:punct:]​]+','','g')=regexp_replace(lower(q),'[[:space:][:punct:]​]+','','g')) end))
     and (inv='' or lower(btrim(i.invoice_no))=lower(inv))
     and (d1 is null or (case when p_date_by='due' then i.due_date else i.invoice_date end)>=d1)
     and (d2 is null or (case when p_date_by='due' then i.due_date else i.invoice_date end)<=d2)
