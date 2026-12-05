@@ -90,6 +90,13 @@ async function admin(req:Request,db:any,body:any){
  if(!numeric(id))return reply({error:"Invalid Telegram identity"},400);
  const u=must(await db.from("bb_serey_users").select("*").eq("telegram_user_id",id).maybeSingle());
  if(!u)return reply({error:"User must first contact Serey privately"},404);
+ if(action==="function_permissions"||action==="save_function_permissions"){
+  const save=action==="save_function_permissions";
+  if(save&&(!Array.isArray(body.keys)||body.keys.length>250||body.keys.some((k:any)=>typeof k!=="string"||k.length>160)||!Number.isSafeInteger(body.revision)||body.revision<0))return reply({error:"Invalid function permission request"},400);
+  const result=must(await db.rpc("bb_serey_function_permissions",{p_actor:actor,p_telegram:id,p_keys:save?body.keys:null,p_revision:save?body.revision:null}));
+  if(result?.error)return reply({error:result.error},409);
+  return reply(result);
+ }
  if(action==="verify"){
   if(u.status!=="pending"&&u.status!=="rejected")return reply({error:"Identity already linked"},409);
   const owner=body.owner===true,uid=owner?actor:clean(body.user_id,36);
