@@ -206,6 +206,36 @@ function selectedAliasIdentity(r){
  if(available.length===1)return available[0];
  return available.find(x=>Number(x.identity_id)===Number(r.aliasTargetId||0))||null;
 }
+function linked(r){return r.staff?[]:[...new Set(matchesFor(r.payerName).map(x=>x.customer_id))].filter(id=>customers.some(c=>c.customer_id===id));}
+function factor(r){return r.currency==="KHR"?1:100}
+function units(r,n){const v=Number(n)*factor(r);return Number.isSafeInteger(Math.round(v))&&v>=0&&Math.abs(v-Math.round(v))<0.00001?Math.round(v):NaN;}
+function sharesFor(r){return linked(r).map(id=>({customerId:id,amount:Number(r.shares?.[id]||0)})).filter(x=>x.amount>0);}
+function splitValid(r){const ids=linked(r);if(ids.length<2)return true;if(!r.shares||!ids.every(id=>Number.isFinite(units(r,r.shares[id]||0))))return false;return sharesFor(r).reduce((n,x)=>n+units(r,x.amount),0)===units(r,r.amount)&&sharesFor(r).length>0;}
+function applyShares(r){
+ if(linked(r).length<2||!splitValid(r))return false;
+ const list=sharesFor(r),anchor=list[0]?.customerId;
+ const m=matchesFor(r.payerName).filter(x=>x.customer_id===anchor);
+ if(!m.length)return false;
+ r.customerId=anchor;r.payerId=Number(m[0].identity_id);r.aliasTargetId=r.payerId;r.exact=false;return true;
+}
+function suggestShares(r){
+ const ids=linked(r);if(!ids.every(id=>financeLoadedCustomers.has(id)))return note("Outstanding balances are not loaded yet.",true);
+ const total=units(r,r.amount);if(!Number.isFinite(total)||total<=0)return note("Enter a valid bank amount.",true);
+ const rate=Number(r.splitRate||0),f=factor(r);
+ const caps=ids.map(id=>{const a=totalsFor(id,r.currency);return {id,cap:Math.floor((r.currency==="USD"?a.usdAr+(rate>1?a.khrAr/rate:0):a.khrAr+(rate>1?a.usdAr*rate:0))*f+0.000001)}});
+ if(caps.some(x=>!Number.isSafeInteger(x.cap)))return note("Invalid outstanding amounts.",true);
+ const exact=caps.filter(x=>x.cap===total);if(exact.length>1)return note("Several outlets exactly match. Choose manually.",true);
+ let left=total;r.shares={};if(exact.length===1){r.shares[exact[0].id]=total/f;left=0;}else for(const x of caps.sort((a,b)=>b.cap-a.cap||a.id.localeCompare(b.id))){const n=Math.min(left,x.cap);r.shares[x.id]=n/f;left-=n;}
+ r.selected=false;applyShares(r);renderRow(r);note(left?"Suggested amounts; assign remaining funds manually.":"Suggested amounts ready. Review before selecting.");
+}
+function splitPanel(r){
+ const ids=linked(r);if(ids.length<2)return "";
+ const f=factor(r),total=units(r,r.amount),allocated=ids.reduce((n,id)=>n+units(r,r.shares?.[id]||0),0);
+ return '<div class="bankstats outlet-panel" style="border-color:#52758f"><strong>Shared payer · '+ids.length+' linked outlets</strong><div class="sub">One receipt, multiple outlet balances. No invoices are settled.</div>'+
+ ids.map(id=>{const a=totalsFor(id,r.currency);return '<div style="display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:8px;padding:9px 0;border-bottom:1px solid #52758f"><div><strong>'+esc(customerName(id))+'</strong><div class="sub">'+(financeLoadedCustomers.has(id)?'Outstanding A/R: '+usd(a.usdAr)+' / '+khr(a.khrAr):'Loading A/R…')+'</div></div><div><label>Allocate '+esc(r.currency)+'</label><input type="number" min="0" step="'+(f===1?'1':'0.01')+'" data-id="'+esc(r.id)+'" data-share="'+esc(id)+'" value="'+esc(r.shares?.[id]??0)+'"></div></div>'}).join("")+
+ '<div class="field"><label>KHR per USD (for cross-currency suggestions only)</label><input type="number" min="1" step="any" data-id="'+esc(r.id)+'" data-split-rate="1" value="'+esc(r.splitRate||"")+'" placeholder="Optional exchange rate"></div>'+
+ '<div class="sub">Allocated: '+esc(amount(allocated/f,r.currency))+' · Remaining: '+esc(amount((total-allocated)/f,r.currency))+'</div><div class="actions"><button class="secondary smallbtn" data-action="suggest-shares" data-id="'+esc(r.id)+'">Suggest allocations</button><button class="smallbtn" data-action="apply-shares" data-id="'+esc(r.id)+'">Apply &amp; Select</button></div><div class="sub">Assign the full receipt. Suggestions are not automatic approval.</div></div>';
+}
 function populate(){
  rows=entries.map(e=>{
   const matches=matchesFor(e.sender_name);
@@ -221,7 +251,7 @@ function populate(){
    payerName:cl(p.payer_name||e.sender_name),transactionId:cl(p.transaction_id||e.transaction_id).toUpperCase(),
    amount:p.amount??e.amount??"",currency:cl(p.currency||e.currency).toUpperCase(),
    receivedDate:cl(p.received_date||e.received_date),bankName:cl(p.bank_name||e.bank_channel),
-   sourceMessage:e.source_message_id
+   shares:Object.fromEntries((Array.isArray(p.outlet_shares)?p.outlet_shares:[]).map(x=>[x.customerId,x.amount])),sourceMessage:e.source_message_id
   };
  });
 }
@@ -234,6 +264,7 @@ function duplicateReason(row){
  return previous?"Repeated reference in this batch":"";
 }
 function valid(row){
+ if(!splitValid(row))return false;
  if(!row.customerId||!customers.some(c=>c.customer_id===row.customerId))return false;
  if(!/^[A-Z0-9_/-]{4,160}$/.test(cl(row.transactionId).toUpperCase()))return false;
  if(cl(row.original?.bank_channel).toUpperCase()==="KHQR"&&/^[0-9]{9,24}$/.test(cl(row.transactionId)))return false;
@@ -250,6 +281,7 @@ function labelFor(row){
   return {txt:"STAND is merchant ID — enter the KHQR Hash instead",css:"bad"};
  const dup=duplicateReason(row);if(dup)return {txt:"Duplicate · "+dup,css:"bad"};
  if(row.staff)return {txt:row.customerId?"Company staff · one-time beneficiary selected":"Company staff · beneficiary required",css:row.customerId?"good":"warn"};
+ if(linked(row).length>1)return {txt:splitValid(row)?"Shared payer · allocation ready":"Shared payer · allocate outlets",css:splitValid(row)?"good":"warn"};
  if(!row.customerId)return {txt:"Choose customer",css:"warn"};
  if(!valid(row))return {txt:"Missing / invalid details",css:"warn"};
  if(row.exact)return {txt:"Directory match · verify",css:"good"};
@@ -311,9 +343,7 @@ function rowDetails(r){
     '<div class="bankstats">No saved payer for this customer. <strong>Register Once works immediately</strong> after selecting the transaction; a permanent bank payer is optional.</div>':
     '<div class="bankstats">Choose an existing customer above, then use <strong>Assign &amp; Select</strong> to include this transfer for final review. No bank payer directory entry is required.</div>';
  const finance=financeText(r);
- const multiOutletHint=sharedOutletCount>1
-   ?'<div class="bankstats" style="border-color:#b6d1ec;background:#eff7ff"><strong>Shared payer: '+sharedOutletCount+' linked outlets.</strong> Register the bank receipt ONCE; then Bank History → Allocate Outlets. Do not duplicate the bank transaction ID.</div>'
-   :'';
+ const multiOutletHint=splitPanel(r);
  return '<div class="edit">'+multiOutletHint+
   '<div class="field"><label>Customer assignment · quick search by name, ID or location</label>'+
   '<input type="search" class="customer-search" data-id="'+esc(r.id)+'" placeholder="Type customer name / ID…" autocomplete="off">'+
@@ -334,7 +364,7 @@ function rowDetails(r){
   aliasPicker+
   '<div class="actions">'+
   (r.payerId?'<button class="secondary smallbtn" data-action="once" data-id="'+esc(r.id)+'">Use Once Instead</button>':'')+
-  (!r.staff&&r.customerId?'<button class="secondary smallbtn" data-action="directory" data-id="'+esc(r.id)+'">'+
+  (!r.staff&&r.customerId&&!matchesFor(r.payerName).some(x=>x.customer_id===r.customerId)?'<button class="secondary smallbtn" data-action="directory" data-id="'+esc(r.id)+'">'+
     (identityList.length?'Add Alternative Name':'Create First Bank Payer (Optional)')+'</button>':'')+
   '</div>'+
   '<div class="bankstats finance-summary" style="white-space:pre-line">'+esc(finance)+'</div>'+
@@ -384,6 +414,7 @@ function refreshFinanceSummaries(){
   const container=[...host.children].find(node=>node.dataset?.row===r.id);
   const box=container?.querySelector(".finance-summary");
   if(box)box.textContent=financeText(r);
+   const panel=container?.querySelector(".outlet-panel");if(panel&&!panel.contains(document.activeElement))panel.outerHTML=splitPanel(r);
  }
 }
 function scheduleFinance(){
@@ -392,7 +423,7 @@ function scheduleFinance(){
 }
 function findRow(id){return rows.find(r=>r.id===id)}
 async function loadFinance(){
- const ids=[...new Set(rows.map(r=>r.customerId)
+ const ids=[...new Set(rows.flatMap(r=>[r.customerId,...linked(r)])
   .filter(id=>id&&!financeLoadedCustomers.has(id)))].slice(0,100);
  if(!ids.length)return;
  if(financeInFlight){financeAgain=true;return;}
@@ -504,6 +535,8 @@ async function rememberPayer(r){
  if(!r.customerId){note("Choose the beneficiary customer first.",true);return;}
  if(r.staff){note("Company staff deposits must use Register Once. Do not save the salesman's name in a customer's permanent bank directory.",true);return;}
  if(!r.payerName||r.payerName.length<2){note("Enter the sender name first.",true);return;}
+ const already=matchesFor(r.payerName).find(x=>x.customer_id===r.customerId);
+ if(already){r.payerId=Number(already.identity_id);r.aliasTargetId=r.payerId;renderRow(r);return note("Existing payer identity reused.");}
  const current=identitiesForCustomer(r.customerId);
  const existing=current.length?selectedAliasIdentity(r):null;
  if(current.length&&!existing){
@@ -598,7 +631,7 @@ function buildChoices(){
   transaction_id:cl(r.transactionId).toUpperCase(),
   payer_identity_id:r.payerId||null,payer_name:r.payerName,
   amount:Number(r.amount),currency:r.currency,received_date:r.receivedDate,
-  bank_name:r.bankName
+  bank_name:r.bankName,outlet_shares:linked(r).length>1&&sharesFor(r).length>1?sharesFor(r):[]
  }));
 }
 async function registerPrepared(){
@@ -614,11 +647,11 @@ async function registerPrepared(){
   let recorded=false;
   try{const chk=await call("record",{draft_id:e.draft_id});recorded=chk?.registered===true;}catch(_){}
   if(!recorded){
-   const result=await rpc(p.payer_identity_id==null?"bb_bank_register_invoice_tx_no_directory":"bb_bank_register_invoice_tx_v4",{
+   const result=await rpc(Array.isArray(p.outlet_shares)&&p.outlet_shares.length>1?"bb_bank_verify_split_v1":p.payer_identity_id==null?"bb_bank_register_invoice_tx_no_directory":"bb_bank_register_invoice_tx_v4",{
     p_customer_id:p.customer_id,p_transaction_id:p.transaction_id,p_amount:p.amount,
     p_currency:p.currency,p_invoice_currency:p.invoice_currency,p_exchange_rate:p.exchange_rate,
     p_received_date:p.received_date,...(p.payer_identity_id==null?{p_payer_name:p.payer_name}:{p_payer_identity_id:p.payer_identity_id}),
-    p_bank_name:p.bank_name||null
+    p_bank_name:p.bank_name||null,...(Array.isArray(p.outlet_shares)&&p.outlet_shares.length>1?{p_shares:p.outlet_shares}:{})
    });
    if(!result?.success)throw Error("Protected Bank Register did not confirm reference "+p.transaction_id);
    await call("record",{draft_id:e.draft_id});
@@ -745,7 +778,9 @@ el("loginForm").onsubmit=async e=>{
 el("rows").addEventListener("click",async e=>{
  const target=e.target.closest("[data-action]");if(!target||busy||batch?.status!=="reviewing")return;
  const row=findRow(target.dataset.id),action=target.dataset.action;if(!row)return;
- if(action==="expand"){row.expanded=!row.expanded;renderRow(row);if(row.expanded)focusCustomerSearch(row.id);return;}
+ if(action==="expand"){row.expanded=!row.expanded;renderRow(row);if(row.expanded&&linked(row).length<2)focusCustomerSearch(row.id);return;}
+ if(action==="suggest-shares"){suggestShares(row);return;}
+ if(action==="apply-shares"){if(!applyShares(row)||!valid(row)||duplicateReason(row)){row.selected=false;renderRow(row);return note("Allocate the full receipt and verify transaction details.",true);}row.selected=true;renderRow(row);clearNote();return;}
  if(action==="pick"||action==="pick-select"){
   const id=cl(target.dataset.customer);
   if(!customers.some(c=>c.customer_id===id))return;
@@ -754,7 +789,7 @@ el("rows").addEventListener("click",async e=>{
   // customer. We never silently add them to the permanent directory.
   const allMatches=matchesFor(row.payerName);
   const exact=allMatches.filter(x=>x.customer_id===id);
-  row.exact=!row.staff&&exact.length===1&&allMatches.length===1;
+  row.exact=!row.staff&&exact.length===1;
   if(row.exact){row.payerId=Number(exact[0].identity_id);row.aliasTargetId=row.payerId;}
   if(action==="pick-select"){
    if(valid(row)&&!duplicateReason(row)){
@@ -778,6 +813,8 @@ el("rows").addEventListener("input",e=>{
 });
 el("rows").addEventListener("change",e=>{
  const id=e.target.dataset.id,row=findRow(id);if(!row||busy||batch.status!=="reviewing")return;
+ if(e.target.dataset.share){row.shares=row.shares||{};row.shares[e.target.dataset.share]=e.target.value;row.selected=false;applyShares(row);renderRow(row);return;}
+ if(e.target.dataset.splitRate){row.splitRate=e.target.value;return;}
  if(e.target.dataset.action==="check"){row.selected=e.target.checked;clearNote();render();return;}
  if(e.target.dataset.action==="alias-target"){
   row.aliasTargetId=Number(e.target.value||0);clearNote();renderRow(row);return;
@@ -785,7 +822,8 @@ el("rows").addEventListener("change",e=>{
  const field=e.target.dataset.field;
  if(field&&Object.prototype.hasOwnProperty.call(row,field)){
   row[field]=e.target.value;
-  if(field==="payerName")row.payerId=0;
+  if(["payerName","amount","currency"].includes(field)){row.shares={};row.selected=false;}
+  if(field==="payerName"){row.payerId=0;scheduleFinance();}
   clearNote();render();
  }
 });
