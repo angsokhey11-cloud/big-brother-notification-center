@@ -193,13 +193,14 @@ function quickCustomerMatches(search){
    return ar-br;
   }).slice(0,8).map(c=>c.value);
 }
+function activeCustomer(id){return customers.some(c=>c.customer_id===id&&c.active!==false);}
 function matchesFor(sender){
  const target=norm(sender);if(!target)return[];
- return identities.filter(x=>x.active===true&&[x.account_holder_name,...(Array.isArray(x.alternative_names)?x.alternative_names:[])].some(n=>norm(n)===target));
+ return identities.filter(x=>x.active===true&&activeCustomer(x.customer_id)&&[x.account_holder_name,...(Array.isArray(x.alternative_names)?x.alternative_names:[])].some(n=>norm(n)===target));
 }
 function customerName(id){const c=customers.find(x=>x.customer_id===id);return c?cl(c.customer_name||c.customer_id)+" · "+c.customer_id+(c.location_code?" · "+cl(c.location_code):""):cl(id);}
 function identitiesForCustomer(customerId){
- return identities.filter(p=>p.active===true&&p.customer_id===customerId);
+ return identities.filter(p=>p.active===true&&activeCustomer(p.customer_id)&&p.customer_id===customerId);
 }
 function selectedAliasIdentity(r){
  const available=identitiesForCustomer(r.customerId);
@@ -242,10 +243,13 @@ function populate(){
   const unique=[...new Set(matches.map(x=>cl(x.customer_id)))];
   const staff=!!e.sender_is_staff;
   const p=e.review_payload||{};
-  const assigned=cl(p.customer_id)||(staff?"":unique.length===1?unique[0]:"");
-  const payer=Number(p.payer_identity_id||0)||(staff?0:unique.length===1&&matches.length===1?Number(matches[0].identity_id):0);
+  const savedCustomer=cl(p.customer_id);
+  const locked=batch.status==="processing";
+  const assigned=locked?savedCustomer:savedCustomer?(activeCustomer(savedCustomer)?savedCustomer:""):(staff?"":unique.length===1?unique[0]:"");
+  const savedPayer=Number(p.payer_identity_id||0);
+  const payer=locked?savedPayer:assigned?(savedPayer&&identities.some(x=>x.active===true&&x.customer_id===assigned&&Number(x.identity_id)===savedPayer)?savedPayer:(!staff&&matches.filter(x=>x.customer_id===assigned).length===1?Number(matches.find(x=>x.customer_id===assigned).identity_id):0)):0;
   return {
-   id:e.draft_id,original:e,selected:e.review_decision==="new_invoice",
+   id:e.draft_id,original:e,selected:e.review_decision==="new_invoice"&&(locked||!!assigned),
    staff,unique,exact:!staff&&unique.length===1&&matches.length===1,
    customerId:assigned,payerId:payer,aliasTargetId:payer||0,expanded:false,
    payerName:cl(p.payer_name||e.sender_name),transactionId:cl(p.transaction_id||e.transaction_id).toUpperCase(),
@@ -754,7 +758,7 @@ async function initialize(){
    el("completeText").textContent="This review has already been completed or cancelled. Open a new collection in the Bank Assistant topic.";view("complete");return;
   }
   const [cs,ids]=await Promise.all([rpc("bb_bank_register_customers"),rpc("bb_customer_bank_identity_list")]);
-  customers=Array.isArray(cs)?cs:[];rebuildCustomerSearchIndex();identities=Array.isArray(ids)?ids:[];
+  customers=Array.isArray(cs)?cs.filter(c=>c.active!==false):[];rebuildCustomerSearchIndex();identities=Array.isArray(ids)?ids:[];
   duplicates=new Map();
   for(const d of result.analysis?.duplicates||[]){
    const id=cl(d.transaction_id).toUpperCase();
