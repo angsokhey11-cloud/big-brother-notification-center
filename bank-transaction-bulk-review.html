@@ -178,6 +178,118 @@ async function signin(email,password){
 function todayCambodia(){return new Date(Date.now()+7*3600000).toISOString().slice(0,10)}
 function dateValid(d){if(!/^\d{4}-\d{2}-\d{2}$/.test(cl(d))||d>todayCambodia())return false;const v=new Date(d+"T00:00:00Z");return !Number.isNaN(v.getTime())&&v.toISOString().slice(0,10)===d}
 // Search index is built once. Typing and choosing a customer need no server call.
+  function bbCustomerSearchText(value) {
+    return String(value ?? '').normalize('NFKC').toLowerCase()
+      .replace(/[០-៩]/g, d => String(d.charCodeAt(0) - 0x17e0))
+      .replace(/\p{Cf}/gu, '')
+      .replace(/[\p{P}\p{S}\s\p{Z}]+/gu, ' ').trim();
+  }
+
+  function bbCustomerSearchParts(value) {
+    const text = bbCustomerSearchText(value);
+    return {compact:text.replace(/ /g,''), words:text ? text.split(' ') : []};
+  }
+
+  // Bounded optimal-string-alignment edit distance: insertion, deletion,
+  // substitution or adjacent transposition. Unicode code points retain Khmer marks.
+  function bbCustomerEditDistance(a, b, limit) {
+    const x = Array.from(a), y = Array.from(b);
+    if (Math.abs(x.length-y.length)>limit) return limit+1;
+    let prev2 = null, prev = Array.from({length:y.length+1}, (_,j)=>j);
+    for (let i=1;i<=x.length;i++) {
+      const row = [i];
+      let min = i;
+      for (let j=1;j<=y.length;j++) {
+        row[j]=Math.min(prev[j]+1,row[j-1]+1,prev[j-1]+(x[i-1]===y[j-1]?0:1));
+        if (i>1 && j>1 && x[i-1]===y[j-2] && x[i-2]===y[j-1]) {
+          row[j]=Math.min(row[j],prev2[j-2]+1);
+        }
+        min=Math.min(min,row[j]);
+      }
+      if (min>limit) return limit+1;
+      prev2=prev;prev=row;
+    }
+    return prev[y.length];
+  }
+
+  function bbCustomerFuzzyQuality(a,b) {
+    const n=Array.from(a).length, m=Array.from(b).length;
+    // No fuzzy matching for short input or identifiers/phone numbers.
+    if(n<5 || !/\p{L}/u.test(a) || /\p{N}/u.test(a)) return 0;
+    const limit=n>=8?2:1;
+    const d=bbCustomerEditDistance(a,b,limit);
+    const similarity=1-d/Math.max(n,m);
+    return d<=limit && similarity>=0.72 ? similarity : 0;
+  }
+
+  function bbCustomerRank(customer, query) {
+    const q=query.compact;
+    if(!q)return null;
+    const name=bbCustomerSearchParts(customer?.name);
+    const code=bbCustomerSearchParts(customer?.customerId).compact;
+    const phone=bbCustomerSearchParts(customer?.phone).compact;
+    const address=bbCustomerSearchParts(customer?.address).compact;
+    if(name.compact===q)return {score:1000,kind:'name'};
+    if(name.compact.startsWith(q))return {score:950,kind:'name'};
+    if(name.words.some(w=>w.startsWith(q)))return {score:900,kind:'name'};
+    if(name.compact.includes(q))return {score:850,kind:'name'};
+    if(query.words.length>1 && query.words.every(w=>name.words.some(n=>n.startsWith(w))))
+      return {score:875,kind:'name'};
+    if(code===q || phone===q)return {score:800,kind:'detail'};
+    if(code.startsWith(q) || phone.startsWith(q))return {score:780,kind:'detail'};
+    if(code.includes(q) || phone.includes(q))return {score:760,kind:'detail'};
+
+    let quality=bbCustomerFuzzyQuality(q,name.compact);
+    if(query.words.length===1){
+      for(const word of name.words)quality=Math.max(quality,bbCustomerFuzzyQuality(q,word));
+    }else{
+      // Reordered multi-word misspellings can match when each word has a
+      // separate plausible counterpart. Exact/prefix words anchor the match.
+      const available=name.words.slice();let total=0,matched=true,anchor=false;
+      for(const word of query.words){
+        let best=0,bestIndex=-1;
+        for(let i=0;i<available.length;i++){
+          const value=available[i];
+          const score=value===word?1:value.startsWith(word)?0.99:bbCustomerFuzzyQuality(word,value);
+          if(score>best){best=score;bestIndex=i;}
+        }
+        if(bestIndex<0){matched=false;break;}
+        if(best>=0.99)anchor=true;
+        total+=best;available.splice(bestIndex,1);
+      }
+      if(matched&&anchor)quality=Math.max(quality,total/query.words.length);
+    }
+    if(quality>0)return {score:600+Math.round(quality*100),kind:'fuzzy'};
+    if(address.includes(q))return {score:400,kind:'address'};
+    return null;
+  }
+
+  function bbRankCustomerMatches(rows, query) {
+    return rows.map((customer,index)=>({customer,index,match:bbCustomerRank(customer,query)}))
+      .filter(row=>row.match)
+      .sort((a,b)=>b.match.score-a.match.score || a.index-b.index);
+  }
+
+
+  // Shared Invoice Generator search; supplemental fields remain literal/normalized,
+  // never fuzzy, and original record IDs are retained.
+  function bbSmartRows(rows, value, project, extra) {
+    const query=bbCustomerSearchParts(value);
+    if(!query.compact)return rows.slice();
+    const raw=String(value??'').trim().toLowerCase();
+    return rows.map((row,index)=>{
+      const record=project(row);
+      const fields=extra?extra(row):[];
+      const detail=[record.customerId,record.phone,record.address,...fields].map(x=>String(x??''));
+      const rank=bbCustomerRank(record,query);
+      const exact=detail.some(x=>bbCustomerSearchParts(x).compact===query.compact);
+      const contains=detail.some(x=>bbCustomerSearchParts(x).compact.includes(query.compact));
+      const combined=[record.name,...detail].join(' ').toLowerCase().includes(raw);
+      const score=Math.max(rank?.score||0,exact?800:contains?760:combined?700:0);
+      return {row,index,score};
+    }).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.index-b.index).map(x=>x.row);
+  }
+
 function rebuildCustomerSearchIndex(){
  customerSearchIndex=customers.map(c=>({
   value:c,normalized:norm(cl(c.customer_name)+" "+cl(c.customer_id)+" "+cl(c.location_code||"")),
@@ -185,13 +297,8 @@ function rebuildCustomerSearchIndex(){
  }));
 }
 function quickCustomerMatches(search){
- const q=norm(search);if(!q)return [];
- return customerSearchIndex.filter(c=>c.normalized.includes(q))
-  .sort((a,b)=>{
-   const ar=a.id===q?0:a.id.startsWith(q)?1:a.name.startsWith(q)?2:3;
-   const br=b.id===q?0:b.id.startsWith(q)?1:b.name.startsWith(q)?2:3;
-   return ar-br;
-  }).slice(0,8).map(c=>c.value);
+ if(!bbCustomerSearchParts(search).compact)return [];
+ return bbSmartRows(customerSearchIndex,search,c=>({name:c.value.customer_name,customerId:c.value.customer_id,phone:c.value.phone}),c=>[c.value.location_code]).slice(0,8).map(c=>c.value);
 }
 function activeCustomer(id){return customers.some(c=>c.customer_id===id&&c.active!==false);}
 function matchesFor(sender){
@@ -394,11 +501,7 @@ function rowHTML(r,i){
 function render(){
  if(!batch)return;
  el("mode").textContent=batch.status==="processing"?"Finalizing batch":"Private · "+rows.length+" notices";
- const display=rows.filter(r=>{
-  if(!filterText)return true;
-  const combined=[r.original.sender_name,r.transactionId,r.customerId,customerName(r.customerId)].map(norm).join(" ");
-  return combined.includes(filterText);
- });
+ const display=bbSmartRows(rows,filterText,r=>({name:customerName(r.customerId),customerId:r.customerId}),r=>[r.original.sender_name,r.transactionId]);
  el("rows").innerHTML=display.map(r=>rowHTML(r,rows.indexOf(r))).join("");
  metric();
  el("selectSuggested").disabled=busy||batch.status!=="reviewing";
