@@ -314,7 +314,11 @@ function selectedAliasIdentity(r){
  if(available.length===1)return available[0];
  return available.find(x=>Number(x.identity_id)===Number(r.aliasTargetId||0))||null;
 }
-function linked(r){return r.staff?[]:[...new Set(matchesFor(r.payerName).map(x=>x.customer_id))].filter(id=>customers.some(c=>c.customer_id===id));}
+let walletGroups=[];
+function groupOf(r){return walletGroups.find(g=>g.members.includes(r.customerId))}
+function walletOf(r){return groupOf(r)&&!r.individual?groupOf(r).id:null}
+function walletField(r,locked){const g=groupOf(r);return g?'<label>Wallet <select data-wallet="1" data-id="'+esc(r.id)+'" '+(locked||busy?'disabled':'')+'><option value="group">Shared · '+esc(g.name)+'</option><option value="individual" '+(r.individual?'selected':'')+'>Individual outlet</option></select></label>':''}
+function linked(r){return groupOf(r)||r.staff?[]:[...new Set(matchesFor(r.payerName).map(x=>x.customer_id))].filter(id=>customers.some(c=>c.customer_id===id));}
 function factor(r){return r.currency==="KHR"?1:100}
 function units(r,n){const v=Number(n)*factor(r);return Number.isSafeInteger(Math.round(v))&&v>=0&&Math.abs(v-Math.round(v))<0.00001?Math.round(v):NaN;}
 function sharesFor(r){return linked(r).map(id=>({customerId:id,amount:Number(r.shares?.[id]||0)})).filter(x=>x.amount>0);}
@@ -358,7 +362,7 @@ function populate(){
   return {
    id:e.draft_id,original:e,selected:e.review_decision==="new_invoice"&&(locked||!!assigned),
    staff,unique,exact:!staff&&unique.length===1&&matches.length===1,
-   customerId:assigned,payerId:payer,aliasTargetId:payer||0,expanded:false,
+   individual:locked&&!p.wallet_group,customerId:assigned,payerId:payer,aliasTargetId:payer||0,expanded:false,
    payerName:cl(p.payer_name||e.sender_name),transactionId:cl(p.transaction_id||e.transaction_id).toUpperCase(),
    amount:p.amount??e.amount??"",currency:cl(p.currency||e.currency).toUpperCase(),
    receivedDate:cl(p.received_date||e.received_date),bankName:cl(p.bank_name||e.bank_channel),
@@ -495,7 +499,7 @@ function rowHTML(r,i){
  '<div class="line" style="margin-top:7px"><span class="label '+tag.css+'">'+esc(tag.txt)+'</span>'+
  '<button class="smallbtn secondary" data-action="expand" data-id="'+esc(r.id)+'">'+(r.expanded?"Hide details":"Assign / Details")+'</button></div>'+
  '<div class="sub">Customer: <strong>'+esc(r.customerId?customerName(r.customerId):"Not assigned")+'</strong></div>'+
- (r.original.status==="registered"?'<div class="sub">Already registered in this review. Will not register twice.</div>':'')+
+ walletField(r,locked)+(r.original.status==="registered"?'<div class="sub">Already registered in this review. Will not register twice.</div>':'')+
  (r.expanded?rowDetails(r):'')+'</article>';
 }
 function render(){
@@ -734,7 +738,7 @@ function summaries(){
 }
 function buildChoices(){
  return rows.map(r=>({
-  draft_id:r.id,selected:!!r.selected,customer_id:r.customerId,
+  draft_id:r.id,wallet_group:walletOf(r),selected:!!r.selected,customer_id:r.customerId,
   transaction_id:cl(r.transactionId).toUpperCase(),
   payer_identity_id:r.payerId||null,payer_name:r.payerName,
   amount:Number(r.amount),currency:r.currency,received_date:r.receivedDate,
@@ -754,7 +758,8 @@ async function registerPrepared(){
   let recorded=false;
   try{const chk=await call("record",{draft_id:e.draft_id});recorded=chk?.registered===true;}catch(_){}
   if(!recorded){
-   const result=await rpc(Array.isArray(p.outlet_shares)&&p.outlet_shares.length>1?"bb_bank_verify_split_v1":p.payer_identity_id==null?"bb_bank_register_invoice_tx_no_directory":"bb_bank_register_invoice_tx_v4",{
+   const register=(fn,args)=>p.wallet_group?rpc('bb_wallet_admin',{p:{op:'register',gid:p.wallet_group,customer:p.customer_id,args}}):rpc(fn,args);
+   const result=await register(Array.isArray(p.outlet_shares)&&p.outlet_shares.length>1?"bb_bank_verify_split_v1":p.payer_identity_id==null?"bb_bank_register_invoice_tx_no_directory":"bb_bank_register_invoice_tx_v4",{
     p_customer_id:p.customer_id,p_transaction_id:p.transaction_id,p_amount:p.amount,
     p_currency:p.currency,p_invoice_currency:p.invoice_currency,p_exchange_rate:p.exchange_rate,
     p_received_date:p.received_date,...(p.payer_identity_id==null?{p_payer_name:p.payer_name}:{p_payer_identity_id:p.payer_identity_id}),
@@ -860,7 +865,7 @@ async function initialize(){
    el("completeTitle").textContent="Review Is Closed";
    el("completeText").textContent="This review has already been completed or cancelled. Open a new collection in the Bank Assistant topic.";view("complete");return;
   }
-  const [cs,ids]=await Promise.all([rpc("bb_bank_register_customers"),rpc("bb_customer_bank_identity_list")]);
+  walletGroups=(await rpc("bb_wallet_admin",{p:{op:"list"}})).groups;const [cs,ids]=await Promise.all([rpc("bb_bank_register_customers"),rpc("bb_customer_bank_identity_list")]);
   customers=Array.isArray(cs)?cs.filter(c=>c.active!==false):[];rebuildCustomerSearchIndex();identities=Array.isArray(ids)?ids:[];
   duplicates=new Map();
   for(const d of result.analysis?.duplicates||[]){
@@ -891,7 +896,7 @@ el("rows").addEventListener("click",async e=>{
  if(action==="pick"||action==="pick-select"){
   const id=cl(target.dataset.customer);
   if(!customers.some(c=>c.customer_id===id))return;
-  row.customerId=id;row.payerId=0;row.aliasTargetId=0;
+  row.customerId=id;row.individual=false;row.payerId=0;row.aliasTargetId=0;
   // An unknown/staff payer is a valid one-time registration for the chosen
   // customer. We never silently add them to the permanent directory.
   const allMatches=matchesFor(row.payerName);
@@ -920,7 +925,7 @@ el("rows").addEventListener("input",e=>{
 });
 el("rows").addEventListener("change",e=>{
  const id=e.target.dataset.id,row=findRow(id);if(!row||busy||batch.status!=="reviewing")return;
- if(e.target.dataset.share){row.shares=row.shares||{};row.shares[e.target.dataset.share]=e.target.value;row.selected=false;applyShares(row);renderRow(row);return;}
+ if(e.target.dataset.wallet){row.individual=e.target.value==='individual';renderRow(row);return;}if(e.target.dataset.share){row.shares=row.shares||{};row.shares[e.target.dataset.share]=e.target.value;row.selected=false;applyShares(row);renderRow(row);return;}
  if(e.target.dataset.splitRate){row.splitRate=e.target.value;return;}
  if(e.target.dataset.action==="check"){row.selected=e.target.checked;clearNote();render();return;}
  if(e.target.dataset.action==="alias-target"){
